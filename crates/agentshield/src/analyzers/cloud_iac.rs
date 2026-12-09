@@ -350,25 +350,22 @@ pub fn analyze(cmd: &NormalizedCommand, findings: &mut Vec<Finding>) {
                 });
             }
         }
-        "gh" => {
-            if (s0 == "repo" && s1 == "delete")
-                || (s0 == "secret" && matches!(s1, "delete" | "remove"))
-            {
-                findings.push(Finding {
-                    rule_id: format!("cloud.gh-{s0}-{s1}"),
-                    pack: PackId::CloudIac,
-                    severity: Severity::Critical,
-                    decision: Decision::Deny,
-                    title: format!("Destructive GitHub CLI operation: gh {s0} {s1}"),
-                    reason: "Irreversibly deletes a GitHub repository or Actions secret."
-                        .to_string(),
-                    suggestion: "Confirm with the user before deleting repositories or secrets."
-                        .to_string(),
-                    matched_command: cmd.raw.clone(),
-                    line: None,
-                    origin: cmd.origin.clone(),
-                });
-            }
+        "gh" if (s0 == "repo" && s1 == "delete")
+            || (s0 == "secret" && matches!(s1, "delete" | "remove")) =>
+        {
+            findings.push(Finding {
+                rule_id: format!("cloud.gh-{s0}-{s1}"),
+                pack: PackId::CloudIac,
+                severity: Severity::Critical,
+                decision: Decision::Deny,
+                title: format!("Destructive GitHub CLI operation: gh {s0} {s1}"),
+                reason: "Irreversibly deletes a GitHub repository or Actions secret.".to_string(),
+                suggestion: "Confirm with the user before deleting repositories or secrets."
+                    .to_string(),
+                matched_command: cmd.raw.clone(),
+                line: None,
+                origin: cmd.origin.clone(),
+            });
         }
         _ => {}
     }

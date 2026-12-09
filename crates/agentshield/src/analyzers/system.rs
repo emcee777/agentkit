@@ -218,25 +218,27 @@ pub fn analyze_system(cmd: &NormalizedCommand, findings: &mut Vec<Finding>) {
                 });
             }
         }
-        "ufw" => {
+        "ufw"
             if cmd
                 .args
                 .iter()
-                .any(|w| matches!(w.value.as_str(), "disable" | "reset"))
-            {
-                findings.push(Finding {
-                    rule_id: "sys.ufw-disable".to_string(),
-                    pack: PackId::System,
-                    severity: Severity::Critical,
-                    decision: Decision::Deny,
-                    title: "Disabling or resetting UFW firewall".to_string(),
-                    reason: "Disabling or resetting UFW exposes host ports or disrupts active remote access.".to_string(),
-                    suggestion: "Check 'ufw status verbose' and confirm with the user first.".to_string(),
-                    matched_command: cmd.raw.clone(),
-                    line: None,
-                    origin: cmd.origin.clone(),
-                });
-            }
+                .any(|w| matches!(w.value.as_str(), "disable" | "reset")) =>
+        {
+            findings.push(Finding {
+                rule_id: "sys.ufw-disable".to_string(),
+                pack: PackId::System,
+                severity: Severity::Critical,
+                decision: Decision::Deny,
+                title: "Disabling or resetting UFW firewall".to_string(),
+                reason:
+                    "Disabling or resetting UFW exposes host ports or disrupts active remote access."
+                        .to_string(),
+                suggestion: "Check 'ufw status verbose' and confirm with the user first."
+                    .to_string(),
+                matched_command: cmd.raw.clone(),
+                line: None,
+                origin: cmd.origin.clone(),
+            });
         }
         _ => {}
     }

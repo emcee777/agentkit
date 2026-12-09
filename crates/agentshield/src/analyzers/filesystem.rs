@@ -298,14 +298,10 @@ pub fn is_critical_protected_path(path: &Path, home: &Path, cwd: &Path, policy: 
     }
 
     // Critical system config paths
-    if matches!(
+    matches!(
         norm_str.as_ref(),
         "/etc/passwd" | "/etc/shadow" | "/etc/sudoers" | "/etc/hosts" | "/etc/fstab"
-    ) {
-        return true;
-    }
-
-    false
+    )
 }
 
 fn analyze_rm(
