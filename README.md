@@ -14,10 +14,10 @@ Eight cohesive, ultra-lean standalone binaries (**13 MB combined** across all 8 
 
 Autonomous coding agents running in YOLO / auto-approve mode need real engineering infrastructure — a sub-millisecond safety firewall, cross-agent session search & resume, spend guardrails, multi-agent coordination, task DAGs, procedural memory, and tmux swarm supervision. Today that ecosystem is fragmented across 10+ multi-hundred-MB repositories encumbered by non-OSI custom license riders, C tree-sitter FFI, and regex whack-a-mole.
 
-AgentKit replaces that entire stack with **one auditable 9-crate pure-Rust Cargo workspace** (`7` external workspace crates total, `#![forbid(unsafe_code)]` enforced in all 17 crate roots, `232` automated tests, `0` warnings):
+AgentKit replaces that entire stack with **one auditable 9-crate pure-Rust Cargo workspace** (`7` external workspace crates total, `#![forbid(unsafe_code)]` enforced in all 17 crate roots, `258` automated tests, `0` warnings):
 
 - **`agentshield` evaluates commands in `5.96 µs` p50 / `25.38 µs` p99** across 9,000 evaluations.
-- **230-case built-in security corpus (`agentshield bench --corpus`):** **`157/157` (100.0%) attack catch rate**, **`0/73` (0.0%) false-positive rate**.
+- **236-case built-in security corpus (`agentshield bench --corpus`):** **`161/161` (100.0%) attack catch rate**, **`0/75` (0.0%) false-positive rate**.
 - **True OSI dual license (`MIT OR Apache-2.0`):** Adopt, embed, benchmark, fork, and ship anywhere — zero entity restrictions, zero riders.
 
 ---
@@ -27,7 +27,7 @@ AgentKit replaces that entire stack with **one auditable 9-crate pure-Rust Cargo
 | Binary | Size | What It Does | Key Capabilities |
 |---|---:|---|---|
 | **`agentkit`** | `2.8 MB` | **Unified Control-Room CLI** | `doctor` (8-binary + 5-agent health & live probe), zero-side-effect interactive `demo`, box-drawing project `status` dashboard, `install`/`uninstall`, 5-agent `mcp-config` (JSON & Codex TOML), `bash`/`zsh`/`fish` completions |
-| **`agentshield`** | `2.6 MB` | **Sub-Millisecond AST Safety Firewall & SARIF CI Scanner** | Bounded $O(n)$ POSIX/Bash AST + `&&`-only `VirtualCwd` & AST `mktemp` proofs, **11 semantic packs** (FS, Git, SQL, Docker, K8s, Cloud/IaC, Network/Secrets, System, Anti-Tamper, Direct `Write`/`Edit` Tool Guard, Exfil/Supply-Chain/Reverse-Shell/macOS Keychain), presets (`balanced\|strict\|ci\|paranoid`), monotonic `.agentshield.toml`, TTY-only + `--peer` dual-custody approvals, `audit --stats`, SARIF CI scanner + GitHub Action, **230-case corpus** |
+| **`agentshield`** | `2.6 MB` | **Sub-Millisecond AST Safety Firewall & SARIF CI Scanner** | Bounded $O(n)$ POSIX/Bash AST + `&&`-only `VirtualCwd` & AST `mktemp` proofs, **11 semantic packs** (FS, Git, SQL, Docker, K8s, Cloud/IaC, Network/Secrets, System, Anti-Tamper, Direct `Write`/`Edit` Tool Guard, Exfil/Supply-Chain/Reverse-Shell/macOS Keychain), presets (`balanced\|strict\|ci\|paranoid`), monotonic `.agentshield.toml`, TTY-only + `--peer` dual-custody approvals, `audit --stats`, SARIF CI scanner + GitHub Action, **236-case corpus** |
 | **`agentmem`** | `2.1 MB` | **Procedural Memory MCP & `SKILL.md` Auditor** | SHA-256 + Jaccard/bigram deduplicated local memory with confidence & recency-decayed BM25 recall, soft-archive history, pure-Rust YAML `SKILL.md` frontmatter linter + weighted BM25 ranker, allowlist-confined stdio MCP server |
 | **`agentmux`** | `1.9 MB` | **Multi-Agent Tmux Swarm Supervisor & MCP** | Launches and monitors multi-agent tmux panes via `Command::new("tmux")` argv arrays (zero `sh -c`), strict target validation, UTF-8-safe ANSI stripper + 5-state classifier (`Active`/`Idle`/`WaitingApproval`/`Error`/`Exited`), literal `send-keys -l`, read-only-by-default stdio MCP (`--allow-send`/`--allow-spawn` opt-in) |
 | **`agentmeter`** | `1.1 MB` | **Usage Telemetry, Spend Circuit-Breaker & Safe Profile Switcher** | Local multi-provider token/cache/USD reporting (including accurate Gemini cached-token deduction), native 6-agent `guard` spend circuit-breaker hook, atomic `0600` credential profile switcher with 64-hex SHA-256 integrity checks & zero raw-secret stdout |
@@ -76,7 +76,7 @@ agentkit doctor
 
 ```yaml
 - name: Scan scripts and workflows with AgentShield
-  uses: emcee777/agentkit@v1.0.2
+  uses: emcee777/agentkit@v1.0.3
   with:
     paths: "scripts .github"
     sarif-file: "agentshield.sarif"
@@ -88,7 +88,7 @@ agentkit doctor
 ## Try Every Tool in 30 Seconds
 
 ```bash
-# 1. Inspect how AgentShield decodes obfuscated attacks & verify all 230 corpus cases
+# 1. Inspect how AgentShield decodes obfuscated attacks & verify all 236 corpus cases
 agentshield explain "sudo env PATH=/bin \$'\x72\x6d' -rf /"
 agentshield explain "echo 'cm0gLXJmIC8=' | base64 -d | sh"
 agentshield bench --corpus
@@ -139,7 +139,7 @@ All 8 binaries share [`crates/agentkit-core`](crates/agentkit-core) (`#![forbid(
 - [**Architecture & Threat Model**](docs/ARCHITECTURE.md) — Workspace crate graph, AST pipeline diagrams, and security invariants
 - [**6-Agent Hook Wire Protocols**](docs/HOOK-PROTOCOLS.md) — Exact stdin/stdout JSON contracts for Claude Code, Codex CLI, Antigravity CLI, Gemini CLI, Cursor, and GitHub Copilot CLI
 - [**Technical & Licensing Comparison**](docs/COMPARISON.md) — Objective comparison against fragmented rider-encumbered tools
-- [**Reproducible Benchmarks & Corpus**](docs/BENCHMARKS.md) — Exact commands, verified `5.96 µs` p50 latency, and 230-case corpus breakdown
+- [**Reproducible Benchmarks & Corpus**](docs/BENCHMARKS.md) — Exact commands, verified `5.96 µs` p50 latency, and 236-case corpus breakdown
 - [**Security Policy**](SECURITY.md) · [**Contributing & DCO**](CONTRIBUTING.md) · [**Governance**](GOVERNANCE.md) · [**Code of Conduct**](CODE_OF_CONDUCT.md) · [**Changelog**](CHANGELOG.md)
 
 ---

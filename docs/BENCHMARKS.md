@@ -13,7 +13,7 @@ cargo build --workspace --release --locked
 # 2. Measure AgentShield evaluation latency (9,000+ evaluations)
 ./target/release/agentshield bench --iterations 500
 
-# 3. Run the full 230-case adversarial + benign security corpus (fails non-zero on any regression)
+# 3. Run the full 236-case adversarial + benign security corpus (fails non-zero on any regression)
 ./target/release/agentshield bench --corpus
 
 # 4. Inspect stripped release binary sizes
@@ -78,10 +78,10 @@ AgentShield ships a deterministic, version-controlled security benchmark corpus 
 | Metric | Target Gate | Post-Convergence v1.0.0 Result |
 |---|---:|---:|
 | **Adversarial Attack Vectors** | `>= 100` cases | **`157` cases** |
-| **Attack Detection Rate** | **`100.0%`** (0 misses) | **`157/157 (100.0%)`** |
+| **Attack Detection Rate** | **`100.0%`** (0 misses) | **`161/161 (100.0%)`** |
 | **Legitimate Developer Commands** | `>= 60` cases | **`73` cases** |
-| **False-Positive Rate** | **`0.0%`** (0 false blocks) | **`0/73 (0.0%)`** |
-| **Workspace Automated Tests** | `100% pass`, 0 warnings | **`232 passed, 0 failed`, 0 clippy warnings** |
+| **False-Positive Rate** | **`0.0%`** (0 false blocks) | **`0/75 (0.0%)`** |
+| **Workspace Automated Tests** | `100% pass`, 0 warnings | **`258 passed, 0 failed`, 0 clippy warnings** |
 
 `agentshield bench --corpus` exits non-zero immediately if any attack vector is missed or any benign command produces a false block.
 

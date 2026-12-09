@@ -4,10 +4,10 @@ class Agentkit < Formula
   desc "Pure-Rust, zero-unsafe AI coding agent tooling suite (8 binaries)"
   homepage "https://github.com/emcee777/agentkit"
   license any_of: ["MIT", "Apache-2.0"]
-  version "1.0.2"
+  version "1.0.3"
 
-  url "https://github.com/emcee777/agentkit/archive/refs/tags/v1.0.2.tar.gz"
-  sha256 "943979c2d46a16ac6dd0cea907ed4e06d42f426c27edc751b87863e2c3c1115c"
+  url "https://github.com/emcee777/agentkit/archive/refs/tags/v1.0.3.tar.gz"
+  sha256 "e9e02f80afc62052e0289254032f2283c606042d5e8f5d964f31cfe6dd869d20"
 
   depends_on "rust" => :build
 
