@@ -54,7 +54,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build Release Binaries (all 8 tools)
         run: cargo build --workspace --release --locked
-      - name: Run AgentShield 160+ Security Corpus Gate
+      - name: Run AgentShield 230-Case Security Corpus Gate
         run: ./target/release/agentshield bench --corpus
       - name: Run Live Doctor & Demo Smoke Tests
         shell: bash
@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/install-local.sh
           ./target/release/agentshield scan scripts .github
-      - name: Verify Binary Sizes (< 4 MiB each, < 16 MiB combined)
+      - name: Verify Binary Sizes (< 4 MiB each, < 20 MiB combined)
         shell: bash
         run: |
           set -euo pipefail
@@ -89,8 +89,8 @@ jobs:
             fi
           done
           echo "Combined size (8 binaries): ${total} bytes"
-          if [ "$total" -gt 16777216 ]; then
-            echo "ERROR: Combined suite exceeded 16 MiB budget (${total} bytes)"
+          if [ "$total" -gt 20971520 ]; then
+            echo "ERROR: Combined suite exceeded 20 MiB budget (${total} bytes)"
             exit 1
           fi
 

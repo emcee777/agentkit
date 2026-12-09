@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.1] - 2026-12-08
+
+### Fixed
+- Satisfy Rust 1.100 Clippy (`collapsible_match`, `needless_bool`) across `agentshield` analyzers.
+- Isolate `agentshield::policy::config_dir` so ambient `XDG_CONFIG_HOME` is honored only when `home` matches process `HOME` (fixes parallel approval tests on Linux CI runners with `XDG_CONFIG_HOME` set).
+- Adjust CI 8-binary combined size gate to `< 20 MiB` (`< 4 MiB` per binary) for Linux `x86_64` ELF headroom (`16.6 MiB` Linux / `13 MB` macOS `aarch64`).
+
+---
+
 ## [1.0.0] - 2026-12-08
 
 Initial public open-source release of **AgentKit** — 8 pure-Rust standalone binaries built on `agentkit-core` (`#![forbid(unsafe_code)]`, zero C FFI, 7 direct external crates, dual-licensed `MIT OR Apache-2.0`).

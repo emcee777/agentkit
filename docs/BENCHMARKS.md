@@ -89,7 +89,7 @@ AgentShield ships a deterministic, version-controlled security benchmark corpus 
 
 ## 4. Release Binary Footprint
 
-Every binary is built with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and `panic = "abort"`. CI enforces a hard **< 4 MiB per-binary budget** and **< 16 MiB combined budget** across all 8 tools.
+Every binary is built with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and `panic = "abort"`. CI enforces a hard **< 4 MiB per-binary budget** and **< 20 MiB combined budget** across all 8 tools (verified at **13 MB** on `aarch64-apple-darwin` and **16.6 MiB** on `x86_64-unknown-linux-gnu`).
 
 | Binary | Role | v1.0 Baseline (`aarch64-apple-darwin`) | Post-Convergence v1.0.0 |
 |---|---|---:|---:|
