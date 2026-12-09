@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.2] - 2026-12-08
+
+### Fixed
+- Switch Apple Silicon release runner from retired `macos-14` to `macos-latest` so all 4 release targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) build and publish automatically in CI.
+
+---
+
 ## [1.0.1] - 2026-12-08
 
 ### Fixed
