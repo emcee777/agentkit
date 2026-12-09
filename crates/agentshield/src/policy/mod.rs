@@ -496,7 +496,10 @@ impl Policy {
 }
 
 pub fn config_dir(home: &Path) -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    let matches_env_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .is_some_and(|env_home| Path::new(&env_home) == home);
+    if matches_env_home && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let p = PathBuf::from(xdg);
         if p.is_absolute() {
             return p.join("agentshield");
