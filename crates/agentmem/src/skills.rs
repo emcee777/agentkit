@@ -4,7 +4,9 @@
 use crate::memory::expand_compound_terms;
 use agentkit_core::agents::AgentKind;
 use agentkit_core::bm25::Bm25Index;
-use agentkit_core::fs::{home_dir, normalize_lexical_path, read_regular_bounded};
+use agentkit_core::fs::{
+    home_dir, normalize_lexical_path, read_regular_bounded, resolve_home_contained_root,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +22,18 @@ pub const MAX_SKILL_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_DISCOVERED_SKILLS: usize = 2_000;
 /// Default opener-budget warning threshold for skill descriptions (in Unicode chars).
 pub const DEFAULT_DESCRIPTION_BUDGET_CHARS: usize = 300;
+/// Subdirectory names skipped during recursive `SKILL.md` discovery (trash, VCS, build/env caches).
+pub const SKIP_SKILL_DIRS: &[&str] = &[
+    ".trash",
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+];
 
 /// BM25 field weights for context-aware skill ranking.
 pub const WEIGHT_NAME: f64 = 3.0;
@@ -211,15 +225,28 @@ pub fn resolve_skill_dirs(
 
 /// Discover, parse, and lint all `SKILL.md` / `skill.md` files under `dirs`.
 pub fn scan_skills(dirs: &[PathBuf], opts: &ScanOptions) -> SkillScanReport {
+    let home = home_dir();
+    scan_skills_with_home(dirs, opts, &home)
+}
+
+/// Discover, parse, and lint all `SKILL.md` / `skill.md` files under `dirs`, allowing
+/// `$HOME`-contained symlinked roots against `home` while rejecting symlink escapes and
+/// never following descendant symlinks.
+pub fn scan_skills_with_home(dirs: &[PathBuf], opts: &ScanOptions, home: &Path) -> SkillScanReport {
     let mut scanned_roots = Vec::new();
-    let mut discovered_paths = Vec::new();
+    let mut discovered_paths: Vec<(PathBuf, Option<AgentKind>)> = Vec::new();
     let mut seen_files = HashSet::new();
 
     for root in dirs {
         let root_norm = normalize_lexical_path(root);
         scanned_roots.push(root_norm.display().to_string());
+        let root_agent_hint = infer_agent_from_path(&root_norm);
+        let Ok(resolved_root) = resolve_home_contained_root(root, home) else {
+            continue;
+        };
         discover_skill_files_under(
-            &root_norm,
+            &resolved_root,
+            root_agent_hint,
             0,
             opts.max_depth,
             &mut seen_files,
@@ -229,7 +256,13 @@ pub fn scan_skills(dirs: &[PathBuf], opts: &ScanOptions) -> SkillScanReport {
 
     let mut skills: Vec<DiscoveredSkill> = discovered_paths
         .into_iter()
-        .map(|p| parse_and_lint_skill_file(&p, opts))
+        .map(|(p, agent_hint)| {
+            let mut skill = parse_and_lint_skill_file(&p, opts);
+            if skill.agent.is_none() {
+                skill.agent = agent_hint;
+            }
+            skill
+        })
         .collect();
 
     flag_duplicate_skill_names(&mut skills);
@@ -390,10 +423,11 @@ pub fn rank_discovered_skills(
 
 fn discover_skill_files_under(
     dir: &Path,
+    root_agent_hint: Option<AgentKind>,
     depth: usize,
     max_depth: usize,
     seen_files: &mut HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
+    out: &mut Vec<(PathBuf, Option<AgentKind>)>,
 ) {
     if out.len() >= MAX_DISCOVERED_SKILLS {
         return;
@@ -432,8 +466,9 @@ fn discover_skill_files_under(
                 .unwrap_or("");
             if fname == "SKILL.md" || fname == "skill.md" {
                 let norm = normalize_lexical_path(&entry_path);
-                if seen_files.insert(norm.clone()) {
-                    out.push(norm);
+                let dedup_key = fs::canonicalize(&entry_path).unwrap_or_else(|_| norm.clone());
+                if seen_files.insert(dedup_key) {
+                    out.push((norm, root_agent_hint));
                 }
             }
         } else if entry_meta.file_type().is_dir() && depth < max_depth {
@@ -441,10 +476,17 @@ fn discover_skill_files_under(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if matches!(dname, ".git" | "node_modules" | "target") {
+            if SKIP_SKILL_DIRS.contains(&dname) {
                 continue;
             }
-            discover_skill_files_under(&entry_path, depth + 1, max_depth, seen_files, out);
+            discover_skill_files_under(
+                &entry_path,
+                root_agent_hint,
+                depth + 1,
+                max_depth,
+                seen_files,
+                out,
+            );
         }
     }
 }
@@ -1867,6 +1909,129 @@ Dangling ` backtick before [caught-after-tick](./still-missing.md) on same line.
         assert_eq!(broken.len(), 1, "expected 1 broken link, got {broken:?}");
         assert!(broken[0].message.contains("./still-missing.md"));
         assert_eq!(broken[0].line, Some(11));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_allows_home_contained_symlink_root_skips_trash_and_rejects_descendant_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_skills_root("home-symlink");
+        let home = base.join("home");
+        let infra_skills = home.join("dotfiles").join("infra").join("skills");
+        let real_skill_dir = infra_skills.join("alpha");
+        let trash_dup_dir = infra_skills.join(".trash").join("alpha-old");
+        let outside_skill_dir = base.join("outside-secret-skill");
+
+        fs::create_dir_all(&real_skill_dir).unwrap();
+        fs::create_dir_all(&trash_dup_dir).unwrap();
+        fs::create_dir_all(&outside_skill_dir).unwrap();
+
+        let skill_md = "---\nname: alpha\ndescription: Valid alpha skill.\n---\n\n# Alpha\n";
+        fs::write(real_skill_dir.join("SKILL.md"), skill_md).unwrap();
+        // Duplicate skill inside `.trash/` must be skipped and cause 0 duplicate errors.
+        fs::write(trash_dup_dir.join("SKILL.md"), skill_md).unwrap();
+        // Descendant symlink pointing outside `$HOME` must never be followed.
+        fs::write(
+            outside_skill_dir.join("SKILL.md"),
+            "---\nname: escaped\ndescription: Should never be read.\n---\n\n# Escaped\n",
+        )
+        .unwrap();
+        symlink(&outside_skill_dir, infra_skills.join("linked-escape")).unwrap();
+
+        // `$HOME`-contained dotfiles symlink: `~/.claude -> ~/dotfiles/infra`
+        symlink(home.join("dotfiles").join("infra"), home.join(".claude")).unwrap();
+        let claude_skills = home.join(".claude").join("skills");
+
+        let report = scan_skills_with_home(
+            std::slice::from_ref(&claude_skills),
+            &ScanOptions::default(),
+            &home,
+        );
+        assert_eq!(report.total_skills, 1, "got skills: {:?}", report.skills);
+        assert_eq!(
+            report.error_count, 0,
+            "unexpected errors: {:?}",
+            report.skills
+        );
+        assert_eq!(report.skills[0].display_name(), "alpha");
+        assert_eq!(report.skills[0].agent, Some(AgentKind::ClaudeCode));
+
+        // Scanning both the symlinked path and the canonical path together deduplicates cleanly.
+        let overlap = scan_skills_with_home(
+            &[claude_skills, infra_skills],
+            &ScanOptions::default(),
+            &home,
+        );
+        assert_eq!(overlap.total_skills, 1);
+        assert_eq!(overlap.error_count, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_rejects_symlink_roots_escaping_home_prefix_collision_and_broken_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_skills_root("escape-symlink");
+        let home = base.join("alice");
+        let sibling_prefix = base.join("alice-evil").join("skills").join("evil");
+        let outside = base.join("outside").join("skills").join("escaped");
+
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&sibling_prefix).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let skill_md = "---\nname: escaped\ndescription: Outside home.\n---\n\n# Body\n";
+        fs::write(sibling_prefix.join("SKILL.md"), skill_md).unwrap();
+        fs::write(outside.join("SKILL.md"), skill_md).unwrap();
+
+        symlink(base.join("outside"), home.join(".claude")).unwrap();
+        symlink(base.join("alice-evil"), home.join(".codex")).unwrap();
+        symlink(base.join("does-not-exist"), home.join(".gemini")).unwrap();
+
+        let report = scan_skills_with_home(
+            &[
+                home.join(".claude").join("skills"),
+                home.join(".codex").join("skills"),
+                home.join(".gemini").join("skills"),
+            ],
+            &ScanOptions::default(),
+            &home,
+        );
+        assert_eq!(
+            report.total_skills, 0,
+            "escaping, prefix-collision, and broken symlink roots must yield 0 skills"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_skips_trash_vcs_and_build_directories_without_false_duplicates() {
+        let root = temp_skills_root("skip-dirs");
+        let real_dir = root.join("live-skill");
+        fs::create_dir_all(&real_dir).unwrap();
+        let dup_md = "---\nname: live-skill\ndescription: Clean skill.\n---\n\n# Live\n";
+        fs::write(real_dir.join("SKILL.md"), dup_md).unwrap();
+
+        for skipped in SKIP_SKILL_DIRS {
+            let skipped_skill = root.join(skipped).join("dup-copy");
+            fs::create_dir_all(&skipped_skill).unwrap();
+            fs::write(skipped_skill.join("SKILL.md"), dup_md).unwrap();
+        }
+
+        let report = scan_skills(std::slice::from_ref(&root), &ScanOptions::default());
+        assert_eq!(report.total_skills, 1, "got skills: {:?}", report.skills);
+        assert_eq!(
+            report.error_count, 0,
+            "unexpected errors: {:?}",
+            report.skills
+        );
+        assert_eq!(report.skills[0].display_name(), "live-skill");
 
         let _ = fs::remove_dir_all(&root);
     }

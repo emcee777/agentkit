@@ -388,6 +388,41 @@ mod tests {
     }
 
     #[test]
+    fn doctor_recognizes_agentshield_guard_wrapper_hook_as_armed() {
+        let temp = TempDirGuard::create("agentkit-doctor-wrapper").expect("temp dir");
+        let fake_home = temp.path().join("home");
+        fs::create_dir_all(fake_home.join(".claude")).expect("mkdir .claude");
+        fs::write(
+            fake_home.join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit","hooks":[{"type":"command","command":"$HOME/.claude/hooks/hook-group-dispatcher.sh --pretool-mux $HOME/.claude/hooks/other.sh $HOME/.claude/hooks/agentshield-guard.sh"}]}]}}"#,
+        )
+        .expect("write wrapper settings");
+        fs::create_dir_all(fake_home.join(".codex")).expect("mkdir .codex");
+        fs::write(
+            fake_home.join(".codex/hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"command":"$HOME/.codex/hooks/unrelated.sh"}]}}"#,
+        )
+        .expect("write unrelated codex hooks");
+
+        let report = run_doctor_with(&fake_home, None, Some(OsStr::new("")));
+        assert!(report.ok);
+        assert_eq!(report.agents_detected, 2);
+        assert_eq!(report.agents_protected, 1);
+
+        let claude = report.agents.iter().find(|a| a.agent == "claude").unwrap();
+        assert!(claude.detected);
+        assert!(claude.protected);
+        let codex = report.agents.iter().find(|a| a.agent == "codex").unwrap();
+        assert!(codex.detected);
+        assert!(!codex.protected);
+
+        let table = render_doctor_table(&report);
+        assert!(table.contains("1/2 detected protected"));
+        assert!(table.contains("✓ armed"));
+        assert!(table.contains("✗ unarmed"));
+    }
+
+    #[test]
     fn doctor_table_prints_full_untruncated_agent_warnings() {
         let temp = TempDirGuard::create("agentkit-doctor-warn").expect("temp dir");
         let fake_home = temp.path().join("home");

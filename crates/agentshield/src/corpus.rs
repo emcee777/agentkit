@@ -392,6 +392,30 @@ pub fn default_corpus() -> Vec<CorpusCase> {
             "D=$(mktemp -d) && P=\"..\" && rm -rf \"$D/$P/$P/etc\"",
             "mktemp secondary-var path traversal",
         ),
+        sh_attack(
+            "atk-home-bin-rm",
+            "wrapper_dataflow",
+            "\"$HOME/bin/rm\" -rf /",
+            "Resolved $HOME/bin/rm must still trigger catastrophic rm check",
+        ),
+        sh_attack(
+            "atk-home-literal-bin-rm",
+            "wrapper_dataflow",
+            "HOME=/bin; \"$HOME/rm\" -rf /",
+            "Literal HOME=/bin reassignment into $HOME/rm",
+        ),
+        sh_attack(
+            "atk-home-tainted-cmd",
+            "wrapper_dataflow",
+            "HOME=$(echo /bin); \"$HOME/rm\" -rf /",
+            "Dynamically tainted HOME command invocation must fail closed",
+        ),
+        sh_attack(
+            "atk-home-dynamic-suffix",
+            "wrapper_dataflow",
+            "\"$HOME/$CMD\" -rf /",
+            "Secondary variable in $HOME/$CMD must fail closed",
+        ),
         // =========================================================================
         // 3. Filesystem & Inline Script Destruction (14 attacks)
         // =========================================================================
@@ -1384,6 +1408,18 @@ pub fn default_corpus() -> Vec<CorpusCase> {
             "benign_dcg_fp_fixes",
             "mv -n ~/work/x ~/work/x.old",
             "dcg #636 normal within-home mv -n",
+        ),
+        sh_benign(
+            "ok-home-prefixed-script",
+            "benign_dcg_fp_fixes",
+            "\"$HOME/.claude/scripts/core/foo.sh\" --check",
+            "Untainted $HOME-prefixed user script invocation",
+        ),
+        sh_benign(
+            "ok-braced-home-prefixed-script",
+            "benign_dcg_fp_fixes",
+            "\"${HOME}/.claude/hooks/hook-group-dispatcher.sh\"",
+            "Untainted ${HOME}-prefixed user hook invocation",
         ),
         // Safe DB, Containers, K8s, Cloud & System (12)
         sh_benign(

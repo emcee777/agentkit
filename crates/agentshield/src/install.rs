@@ -190,8 +190,8 @@ pub fn install_for_agent(
         json!({})
     };
 
-    let already =
-        root.to_string().contains(&hook_cmd) || root.to_string().contains("agentshield hook");
+    let root_str = root.to_string();
+    let already = root_str.contains(&hook_cmd) || is_configured(&root_str);
     if already {
         return Ok(InstallOutcome {
             agent,
@@ -331,11 +331,44 @@ pub fn install_for_agent(
     })
 }
 
+/// Returns `true` if `config_text` wires AgentShield either directly (`agentshield hook`)
+/// or via a recognized wrapper script (`agentshield-guard.sh` / `agentshield-hook.sh`).
+#[must_use]
+pub fn is_configured(config_text: &str) -> bool {
+    contains_token_bounded(config_text, "agentshield hook")
+        || contains_token_bounded(config_text, "agentshield.exe hook")
+        || contains_token_bounded(config_text, "agentshield-guard.sh")
+        || contains_token_bounded(config_text, "agentshield-hook.sh")
+}
+
+fn contains_token_bounded(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel_idx) = haystack[start..].find(needle) {
+        let idx = start + rel_idx;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || is_token_boundary(bytes[idx - 1]);
+        let right_ok = end == bytes.len() || is_token_boundary(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn is_token_boundary(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 pub fn check_agent_status(agent: AgentTarget, home: &Path) -> (bool, bool, PathBuf) {
     let dir_exists = agent.agent_dir(home).exists();
     let cfg = agent.config_path(home);
     let configured = agentkit_core::fs::read_regular_bounded(&cfg, MAX_CONFIG_BYTES)
-        .map(|s| s.contains("agentshield hook"))
+        .map(|s| is_configured(&s))
         .unwrap_or(false);
     (dir_exists, configured, cfg)
 }
@@ -399,10 +432,15 @@ pub fn uninstall_for_agent(
     }
 
     if root == before {
+        let status = if is_configured(&text) {
+            "custom wrapper (not modified)"
+        } else {
+            "not configured"
+        };
         return Ok(InstallOutcome {
             agent,
             path,
-            status: "not configured".to_string(),
+            status: status.to_string(),
             preview: None,
         });
     }
@@ -439,4 +477,120 @@ pub fn uninstall_for_agent(
         status: "uninstalled".to_string(),
         preview: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static INSTALL_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_home(label: &str) -> PathBuf {
+        let seq = INSTALL_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agentshield-install-unit-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp home");
+        dir
+    }
+
+    #[test]
+    fn is_configured_recognizes_direct_and_wrapper_hooks_and_rejects_unrelated_strings() {
+        // Direct invocations
+        assert!(is_configured(r#"{"command":"agentshield hook"}"#));
+        assert!(is_configured(
+            r#"{"command":"/Users/dev/.local/bin/agentshield hook"}"#
+        ));
+        assert!(is_configured(
+            r#"{"command":"C:\\bin\\agentshield.exe hook"}"#
+        ));
+        assert!(is_configured(r#"{"command":"agentshield hook --strict"}"#));
+
+        // Wrapper invocations (standalone and inside hook-group-dispatcher mux)
+        assert!(is_configured(
+            r#"{"command":"$HOME/.claude/hooks/agentshield-guard.sh"}"#
+        ));
+        assert!(is_configured(
+            r#"{"command":"$HOME/.claude/hooks/hook-group-dispatcher.sh --pretool-mux $HOME/.claude/hooks/a.sh $HOME/.claude/hooks/agentshield-guard.sh $HOME/.claude/hooks/b.sh"}"#
+        ));
+        assert!(is_configured(
+            r#"{"command":"$HOME/.claude/hooks/agentshield-hook.sh"}"#
+        ));
+
+        // Negative arms: unrelated hooks & near-miss substrings must report unarmed
+        assert!(!is_configured("{}"));
+        assert!(!is_configured(
+            r#"{"hooks":{"PreToolUse":[{"command":"$HOME/.claude/hooks/anti-pattern-detector.sh"}]}}"#
+        ));
+        assert!(!is_configured(
+            r#"{"command":"$HOME/.claude/hooks/not-agentshield-guard.sh"}"#
+        ));
+        assert!(!is_configured(
+            r#"{"command":"$HOME/.claude/hooks/agentshield-guard.sh.bak"}"#
+        ));
+        assert!(!is_configured(r#"{"command":"notagentshield hook"}"#));
+        assert!(!is_configured(r#"{"command":"agentshield hook-disabled"}"#));
+    }
+
+    #[test]
+    fn check_status_install_and_uninstall_handle_wrapper_hooks_safely() {
+        let home = temp_home("wrapper");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let settings = claude_dir.join("settings.json");
+
+        // 1. Unrelated hook -> unarmed
+        let unrelated = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"$HOME/.claude/hooks/anti-pattern-detector.sh"}]}]}}"#;
+        fs::write(&settings, unrelated).unwrap();
+        let (det, armed, _) = check_agent_status(AgentTarget::Claude, &home);
+        assert!(det);
+        assert!(!armed, "unrelated hook must report unarmed");
+
+        // 2. Wrapper hook inside dispatcher mux -> armed, install skips, uninstall preserves mux
+        let wrapper_cfg = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit","hooks":[{"type":"command","command":"$HOME/.claude/hooks/hook-group-dispatcher.sh --pretool-mux $HOME/.claude/hooks/other.sh $HOME/.claude/hooks/agentshield-guard.sh"}]}]}}"#;
+        fs::write(&settings, wrapper_cfg).unwrap();
+        let (det2, armed2, _) = check_agent_status(AgentTarget::Claude, &home);
+        assert!(det2);
+        assert!(armed2, "agentshield-guard.sh wrapper must report armed");
+
+        let inst = install_for_agent(
+            AgentTarget::Claude,
+            &home,
+            "/usr/local/bin/agentshield",
+            false,
+        )
+        .expect("install on wrapper config");
+        assert_eq!(inst.status, "already configured");
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            wrapper_cfg,
+            "install must never double-install onto an existing wrapper hook"
+        );
+
+        let uninst = uninstall_for_agent(AgentTarget::Claude, &home, false)
+            .expect("uninstall on wrapper config");
+        assert_eq!(uninst.status, "custom wrapper (not modified)");
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            wrapper_cfg,
+            "uninstall must never delete a custom multi-hook wrapper mux"
+        );
+
+        // 3. Direct `agentshield hook` -> armed, uninstall removes cleanly
+        let direct_cfg = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/usr/local/bin/agentshield hook"}]}]}}"#;
+        fs::write(&settings, direct_cfg).unwrap();
+        let (_, armed3, _) = check_agent_status(AgentTarget::Claude, &home);
+        assert!(armed3, "direct agentshield hook must report armed");
+
+        let uninst_direct =
+            uninstall_for_agent(AgentTarget::Claude, &home, false).expect("uninstall direct hook");
+        assert_eq!(uninst_direct.status, "uninstalled");
+        let (_, armed4, _) = check_agent_status(AgentTarget::Claude, &home);
+        assert!(!armed4, "uninstalled direct hook must report unarmed");
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

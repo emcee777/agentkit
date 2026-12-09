@@ -61,7 +61,7 @@ pub fn run_doctor(
 
     let mut telemetry_sources = Vec::new();
     let scan_opts = if let Some(root) = root_override {
-        let count = telemetry::count_session_files(root);
+        let count = telemetry::count_session_files_with_home(root, home);
         telemetry_sources.push(TelemetrySourceStatus {
             provider: "custom-root".to_string(),
             path: root.display().to_string(),
@@ -72,7 +72,7 @@ pub fn run_doctor(
     } else {
         for kind in AgentKind::all() {
             for dir in kind.default_session_dirs(home) {
-                let count = telemetry::count_session_files(&dir);
+                let count = telemetry::count_session_files_with_home(&dir, home);
                 telemetry_sources.push(TelemetrySourceStatus {
                     provider: kind.as_str().to_string(),
                     path: dir.display().to_string(),
@@ -84,7 +84,7 @@ pub fn run_doctor(
         telemetry::ScanOptions::for_default_home(home)
     };
 
-    let scan = telemetry::scan_usage(&scan_opts, &pricing_table);
+    let scan = telemetry::scan_usage_with_home(&scan_opts, &pricing_table, home);
 
     let store_path = store_override
         .map(PathBuf::from)

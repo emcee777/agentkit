@@ -6,7 +6,7 @@
 
 use crate::pricing::{CostBreakdown, PricingTable, TokenCounts, infer_provider_from_model};
 use agentkit_core::agents::AgentKind;
-use agentkit_core::fs::read_regular_bounded;
+use agentkit_core::fs::{home_dir, read_regular_bounded, resolve_home_contained_root};
 use agentkit_core::time_hash::{format_utc_rfc3339, now_epoch_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -31,6 +31,16 @@ const SKIP_SCAN_DIRS: &[&str] = &[
     "__pycache__",
     "dist",
     "build",
+];
+const ANTIGRAVITY_SKIP_DIRS: &[&str] = &[
+    "chunks",
+    "scratch",
+    "steps",
+    "tasks",
+    "messages",
+    "subagents",
+    "swarm",
+    ".user_uploaded",
 ];
 
 /// Dimension along which usage records are grouped in reports.
@@ -235,6 +245,13 @@ pub struct SpendSnapshot {
 
 /// Scan all configured roots and extract priced `UsageRecord`s.
 pub fn scan_usage(opts: &ScanOptions, pricing: &PricingTable) -> ScanOutput {
+    let home = home_dir();
+    scan_usage_with_home(opts, pricing, &home)
+}
+
+/// Scan all configured roots using an explicit `home` directory for `$HOME`-contained symlink
+/// root verification.
+pub fn scan_usage_with_home(opts: &ScanOptions, pricing: &PricingTable, home: &Path) -> ScanOutput {
     let mut records = Vec::new();
     let mut files_scanned = 0usize;
     let mut total_bytes_scanned = 0u64;
@@ -244,12 +261,25 @@ pub fn scan_usage(opts: &ScanOptions, pricing: &PricingTable) -> ScanOutput {
         if files_scanned >= MAX_SCAN_FILES || total_bytes_scanned >= MAX_SCAN_TOTAL_BYTES {
             break;
         }
-        if !root.path.exists() {
+        let Ok(resolved_root) = resolve_scan_root(&root.path, home) else {
             continue;
-        }
+        };
+        let effective_provider = root
+            .default_provider
+            .as_deref()
+            .or_else(|| infer_provider_from_path(&root.path))
+            .or_else(|| infer_provider_from_path(&resolved_root));
+        let is_antigravity_root = effective_provider == Some("antigravity");
+
         let mut files = Vec::new();
         let remaining_files = MAX_SCAN_FILES.saturating_sub(files_scanned);
-        collect_session_files(&root.path, 0, remaining_files, &mut files);
+        collect_session_files(
+            &resolved_root,
+            0,
+            remaining_files,
+            is_antigravity_root,
+            &mut files,
+        );
         files.sort();
 
         for path in files {
@@ -263,7 +293,7 @@ pub fn scan_usage(opts: &ScanOptions, pricing: &PricingTable) -> ScanOutput {
             total_bytes_scanned = total_bytes_scanned.saturating_add(file_len);
             files_scanned += 1;
             let (mut file_records, file_errors) =
-                parse_session_file(&path, root.default_provider.as_deref(), pricing);
+                parse_session_file(&path, effective_provider, pricing);
             parse_errors += file_errors;
             for rec in file_records.drain(..) {
                 if let Some(since) = opts.since_epoch_secs {
@@ -285,6 +315,35 @@ pub fn scan_usage(opts: &ScanOptions, pricing: &PricingTable) -> ScanOutput {
         records,
         files_scanned,
         parse_errors,
+    }
+}
+
+fn resolve_scan_root(path: &Path, home: &Path) -> Result<PathBuf, String> {
+    match resolve_home_contained_root(path, home) {
+        Ok(dir) => Ok(dir),
+        Err(dir_err) => {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && meta.file_type().is_file()
+                && let Some(file_name) = path.file_name()
+            {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let resolved_parent = resolve_home_contained_root(parent, home)?;
+                let resolved_file = resolved_parent.join(file_name);
+                let fmeta = fs::symlink_metadata(&resolved_file)
+                    .map_err(|e| format!("cannot stat '{}': {e}", resolved_file.display()))?;
+                if !fmeta.file_type().is_file() {
+                    return Err(format!(
+                        "refusing non-regular file '{}'",
+                        resolved_file.display()
+                    ));
+                }
+                return Ok(resolved_file);
+            }
+            Err(dir_err)
+        }
     }
 }
 
@@ -384,15 +443,85 @@ pub fn compute_spend_snapshot(
 
 /// Count candidate `.json` / `.jsonl` session files under a directory without parsing them.
 pub fn count_session_files(dir: &Path) -> usize {
-    if !dir.exists() {
+    let home = home_dir();
+    count_session_files_with_home(dir, &home)
+}
+
+/// Count candidate `.json` / `.jsonl` session files under a directory using an explicit `home`
+/// for `$HOME`-contained symlink root verification.
+pub fn count_session_files_with_home(dir: &Path, home: &Path) -> usize {
+    let Ok(resolved) = resolve_scan_root(dir, home) else {
         return 0;
-    }
+    };
+    let is_antigravity = infer_provider_from_path(dir) == Some("antigravity")
+        || infer_provider_from_path(&resolved) == Some("antigravity");
     let mut files = Vec::new();
-    collect_session_files(dir, 0, MAX_SCAN_FILES, &mut files);
+    collect_session_files(&resolved, 0, MAX_SCAN_FILES, is_antigravity, &mut files);
     files.len()
 }
 
-fn collect_session_files(path: &Path, depth: usize, max_files: usize, out: &mut Vec<PathBuf>) {
+fn is_antigravity_non_transcript_dir(
+    dir_path: &Path,
+    dir_name: &str,
+    is_antigravity_root: bool,
+) -> bool {
+    if !ANTIGRAVITY_SKIP_DIRS.contains(&dir_name) {
+        return false;
+    }
+    if is_antigravity_root || dir_name == ".user_uploaded" {
+        return true;
+    }
+    dir_path.ancestors().skip(1).any(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".system_generated")
+    })
+}
+
+/// Deduplicate sibling `transcript.jsonl` and `transcript_full.jsonl` in the same directory
+/// (Antigravity `.system_generated/logs/`) so token usage is never double-counted.
+fn redundant_antigravity_transcript_name(children: &[PathBuf]) -> Option<&'static str> {
+    let mut compact_meta: Option<fs::Metadata> = None;
+    let mut full_meta: Option<fs::Metadata> = None;
+
+    for child in children {
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "transcript.jsonl" {
+            if let Ok(m) = fs::symlink_metadata(child)
+                && m.file_type().is_file()
+            {
+                compact_meta = Some(m);
+            }
+        } else if name == "transcript_full.jsonl"
+            && let Ok(m) = fs::symlink_metadata(child)
+            && m.file_type().is_file()
+        {
+            full_meta = Some(m);
+        }
+    }
+
+    let (compact, full) = (compact_meta?, full_meta?);
+    let full_usable = full.len() > 0 && full.len() <= MAX_JSONL_FILE_BYTES;
+    if full_usable {
+        Some("transcript.jsonl")
+    } else if compact.len() > 0 && compact.len() <= MAX_JSONL_FILE_BYTES {
+        Some("transcript_full.jsonl")
+    } else if full.len() <= MAX_JSONL_FILE_BYTES {
+        Some("transcript.jsonl")
+    } else {
+        Some("transcript_full.jsonl")
+    }
+}
+
+fn collect_session_files(
+    path: &Path,
+    depth: usize,
+    max_files: usize,
+    is_antigravity_root: bool,
+    out: &mut Vec<PathBuf>,
+) {
     if depth > MAX_SCAN_DEPTH || out.len() >= max_files {
         return;
     }
@@ -412,20 +541,31 @@ fn collect_session_files(path: &Path, depth: usize, max_files: usize, out: &mut 
     if !ft.is_dir() {
         return;
     }
+    let effective_antigravity =
+        is_antigravity_root || infer_provider_from_path(path) == Some("antigravity");
     if depth > 0
         && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && SKIP_SCAN_DIRS.contains(&name)
+        && (SKIP_SCAN_DIRS.contains(&name)
+            || is_antigravity_non_transcript_dir(path, name, effective_antigravity))
     {
         return;
     }
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    let skip_sibling = redundant_antigravity_transcript_name(&children);
+    for child in children {
         if out.len() >= max_files {
             break;
         }
-        collect_session_files(&entry.path(), depth + 1, max_files, out);
+        if let Some(skip_name) = skip_sibling
+            && child.file_name().and_then(|n| n.to_str()) == Some(skip_name)
+        {
+            continue;
+        }
+        collect_session_files(&child, depth + 1, max_files, effective_antigravity, out);
     }
 }
 
@@ -456,12 +596,14 @@ impl FileContext {
             .map(|d| d.as_secs())
             .unwrap_or_else(now_epoch_secs);
 
-        let session_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown-session")
-            .to_string();
+        let session_id = antigravity_session_id_from_path(path)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "unknown-session".to_string());
 
         let path_provider_hint = root_provider
             .map(str::to_string)
@@ -749,6 +891,18 @@ fn extract_usage_from_object(
                 dedup_message_id: None,
             });
         }
+    }
+
+    // 3b. Antigravity CLI (`agy` v1.5+): `PLANNER_RESPONSE` with top-level token fields
+    if obj.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+        && let Some(tokens) = parse_generic_usage_map(obj)
+    {
+        return Some(ExtractedUsage {
+            tokens,
+            format_provider_hint: Some("antigravity"),
+            model_override: extract_model(obj),
+            dedup_message_id: None,
+        });
     }
 
     // 4. Generic `{usage: {...}}` or nested `response.usage` / `payload.usage` / `result.usage` / `data.usage`
@@ -1182,13 +1336,44 @@ fn infer_provider_from_path(path: &Path) -> Option<&'static str> {
         if seg == ".gemini" || seg == "gemini" {
             return Some("gemini");
         }
-        if seg == ".cursor" || seg == "cursor" {
+        if seg == ".cursor" || seg == "cursor" || seg == "agent-transcripts" {
             return Some("cursor");
         }
         if seg == ".copilot" || seg == "copilot" {
             return Some("copilot");
         }
     }
+    None
+}
+
+/// Derive Antigravity `<conv-id>` session ID from `<brain>/<conv-id>/.system_generated/logs/transcript*.jsonl`
+/// or `<brain>/<conv-id>/transcript*.jsonl` when absent in JSON records.
+fn antigravity_session_id_from_path(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let parent_name = parent.file_name().and_then(|n| n.to_str())?;
+
+    if parent_name == "logs"
+        && let Some(grandparent) = parent.parent()
+        && grandparent.file_name().and_then(|n| n.to_str()) == Some(".system_generated")
+        && let Some(conv_dir) = grandparent.parent()
+        && let Some(conv_id) = conv_dir.file_name().and_then(|n| n.to_str())
+    {
+        let trimmed = conv_id.trim();
+        if !trimmed.is_empty() && trimmed != "brain" {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && (stem.eq_ignore_ascii_case("transcript") || stem.eq_ignore_ascii_case("transcript_full"))
+        && !matches!(parent_name, "logs" | "brain" | ".system_generated")
+    {
+        let trimmed = parent_name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
     None
 }
 
@@ -1588,5 +1773,122 @@ mod tests {
             read_bounded_line(&mut cursor, &mut buf, 64).unwrap(),
             BoundedLineStatus::Eof
         );
+    }
+
+    #[test]
+    fn antigravity_v15_planner_response_dedup_and_transient_dir_skip() {
+        let dir = make_temp_dir("agy-v15");
+        let conv = dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("97039c52-5c42-4d30-95ad-36f6ad1ddedf");
+        let logs = conv.join(".system_generated").join("logs");
+        fs::create_dir_all(logs.join("chunks").join("transcript_full")).unwrap();
+
+        let line = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-09T06:35:12Z","content":"Run diagnostics"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T06:35:26Z","model":"gemini-4-neon-xhigh","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":500,"thinking":"Checking..."}"#,
+            "\n"
+        );
+        // Write BOTH transcript.jsonl and transcript_full.jsonl plus noisy sibling dirs.
+        fs::write(logs.join("transcript.jsonl"), line).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), line).unwrap();
+        fs::write(
+            logs.join("chunks")
+                .join("transcript_full")
+                .join("00000000.jsonl"),
+            line,
+        )
+        .unwrap();
+        for noisy in [
+            conv.join(".system_generated").join("messages"),
+            conv.join(".system_generated").join("steps"),
+            conv.join(".system_generated").join("tasks"),
+            conv.join(".system_generated").join("swarm"),
+            conv.join(".system_generated").join("subagents"),
+            conv.join("scratch"),
+            conv.join(".user_uploaded"),
+        ] {
+            fs::create_dir_all(&noisy).unwrap();
+            fs::write(noisy.join("junk.jsonl"), b"{{{corrupt json\n").unwrap();
+        }
+
+        let pricing = PricingTable::builtin();
+        let scan = scan_usage(&ScanOptions::for_root(conv.clone()), &pricing);
+        assert_eq!(scan.files_scanned, 1);
+        assert_eq!(scan.parse_errors, 0);
+        // Exactly 1 record (never double-counted across transcript.jsonl + transcript_full.jsonl + chunks!)
+        assert_eq!(scan.records.len(), 1);
+        let rec = &scan.records[0];
+        assert_eq!(rec.provider, "antigravity");
+        assert_eq!(rec.session_id, "97039c52-5c42-4d30-95ad-36f6ad1ddedf");
+        assert_eq!(rec.canonical_model, "gemini-4-neon");
+        assert!(!rec.cost.pricing_estimated);
+        assert_eq!(rec.tokens.input_tokens, 2000);
+        assert_eq!(rec.tokens.cache_read_tokens, 8000);
+        assert_eq!(rec.tokens.output_tokens, 500);
+        assert!(rec.cost.total_usd > 0.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_allows_in_home_symlink_root_and_rejects_escape_and_descendant_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = make_temp_dir("symlink-roots");
+        let home = base.join("home");
+        let real_claude = home.join("personal-os").join("infra").join("claude");
+        let real_projects = real_claude.join("projects");
+        let outside = base.join("outside");
+        fs::create_dir_all(&real_projects).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(
+            real_projects.join("sess.jsonl"),
+            r#"{"type":"assistant","sessionId":"stow-meter-1","timestamp":"2026-12-09T06:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000,"output_tokens":200}}}"#,
+        )
+        .unwrap();
+        let secret_file = outside.join("secret.jsonl");
+        fs::write(
+            &secret_file,
+            r#"{"type":"assistant","sessionId":"secret-meter","timestamp":"2026-12-09T06:00:00Z","message":{"id":"m2","model":"claude-sonnet-4-5","usage":{"input_tokens":99999,"output_tokens":99999}}}"#,
+        )
+        .unwrap();
+
+        let dot_claude = home.join(".claude");
+        symlink(&real_claude, &dot_claude).unwrap();
+        symlink(&secret_file, real_projects.join("descendant.jsonl")).unwrap();
+        let escape_root = home.join(".escape");
+        symlink(&outside, &escape_root).unwrap();
+
+        let pricing = PricingTable::builtin();
+        let opts = ScanOptions {
+            roots: vec![
+                ScanRoot {
+                    path: dot_claude.join("projects"),
+                    default_provider: Some("claude".to_string()),
+                },
+                ScanRoot {
+                    path: escape_root,
+                    default_provider: Some("codex".to_string()),
+                },
+            ],
+            since_epoch_secs: None,
+            until_epoch_secs: None,
+        };
+
+        let scan = scan_usage_with_home(&opts, &pricing, &home);
+        assert_eq!(scan.files_scanned, 1);
+        assert_eq!(scan.parse_errors, 0);
+        assert_eq!(scan.records.len(), 1);
+        assert_eq!(scan.records[0].provider, "claude");
+        assert_eq!(scan.records[0].session_id, "stow-meter-1");
+        assert_eq!(scan.records[0].tokens.input_tokens, 1000);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

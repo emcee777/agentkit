@@ -346,6 +346,42 @@ impl PricingTable {
             rule("gpt-4o", "codex", 2.50, 10.00, 1.25, 2.50, &["gpt-4o"]),
             // --- Google Gemini ---
             rule(
+                "gemini-4-neon",
+                "gemini",
+                2.00,
+                12.00,
+                0.20,
+                2.00,
+                &["gemini-4-neon"],
+            ),
+            rule(
+                "gemini-4-carbon",
+                "gemini",
+                1.25,
+                10.00,
+                0.125,
+                1.25,
+                &["gemini-4-carbon"],
+            ),
+            rule(
+                "gemini-4-hydrogen",
+                "gemini",
+                0.30,
+                2.50,
+                0.03,
+                0.30,
+                &["gemini-4-hydrogen"],
+            ),
+            rule(
+                "gemini-pro-orchestrator",
+                "gemini",
+                2.00,
+                12.00,
+                0.20,
+                2.00,
+                &["gemini-pro-orchestrator"],
+            ),
+            rule(
                 "gemini-4-flash",
                 "gemini",
                 0.30,
@@ -848,6 +884,22 @@ mod tests {
         let gem4 = table.resolve("gemini-4-pro-exp");
         assert_eq!(gem4.matched_id, "gemini-4-pro");
         assert!(!gem4.pricing_estimated);
+
+        let neon = table.resolve("gemini-4-neon-xhigh");
+        assert_eq!(neon.matched_id, "gemini-4-neon");
+        assert!(!neon.pricing_estimated);
+
+        let carbon = table.resolve("gemini-4-carbon-high");
+        assert_eq!(carbon.matched_id, "gemini-4-carbon");
+        assert!(!carbon.pricing_estimated);
+
+        let hydrogen = table.resolve("gemini-4-hydrogen-low");
+        assert_eq!(hydrogen.matched_id, "gemini-4-hydrogen");
+        assert!(!hydrogen.pricing_estimated);
+
+        let orch = table.resolve("gemini-pro-orchestrator-v2");
+        assert_eq!(orch.matched_id, "gemini-pro-orchestrator");
+        assert!(!orch.pricing_estimated);
 
         let grok = table.resolve("xai/grok-4-fast");
         assert_eq!(grok.matched_id, "grok-4-fast");

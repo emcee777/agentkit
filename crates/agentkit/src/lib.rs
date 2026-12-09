@@ -303,7 +303,7 @@ fn read_bounded_hook_presence(path: &Path) -> Result<bool, String> {
     }
 
     let text = String::from_utf8(raw).map_err(|_| "config is not valid UTF-8".to_string())?;
-    Ok(text.contains("agentshield hook"))
+    Ok(agentshield::install::is_configured(&text))
 }
 
 /// Truncate text safely on Unicode scalar boundaries to at most `max_chars` characters,
@@ -449,7 +449,7 @@ mod tests {
         assert!(!prot);
         assert!(warn.unwrap_or_default().contains("UTF-8"));
 
-        // Valid config with hook
+        // Valid config with direct hook
         fs::write(
             &cfg,
             r#"{"hooks":{"PreToolUse":[{"command":"agentshield hook"}]}}"#,
@@ -459,5 +459,27 @@ mod tests {
         assert!(det2);
         assert!(prot2);
         assert!(warn2.is_none());
+
+        // Valid config with wrapper hook inside dispatcher mux
+        fs::write(
+            &cfg,
+            r#"{"hooks":{"PreToolUse":[{"command":"$HOME/.claude/hooks/hook-group-dispatcher.sh --pretool-mux $HOME/.claude/hooks/agentshield-guard.sh"}]}}"#,
+        )
+        .unwrap();
+        let (det3, prot3, _, warn3) = safe_check_agent_status(AgentTarget::Claude, &home);
+        assert!(det3);
+        assert!(prot3);
+        assert!(warn3.is_none());
+
+        // Unrelated hook must still report unarmed
+        fs::write(
+            &cfg,
+            r#"{"hooks":{"PreToolUse":[{"command":"$HOME/.claude/hooks/anti-pattern-detector.sh"}]}}"#,
+        )
+        .unwrap();
+        let (det4, prot4, _, warn4) = safe_check_agent_status(AgentTarget::Claude, &home);
+        assert!(det4);
+        assert!(!prot4);
+        assert!(warn4.is_none());
     }
 }

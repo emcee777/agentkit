@@ -11,7 +11,7 @@
 //! - Gracefully skips malformed JSONL lines and unreadable/non-UTF-8 files without panicking.
 
 use agentkit_core::agents::AgentKind;
-use agentkit_core::fs::{home_dir, read_regular_bounded};
+use agentkit_core::fs::{home_dir, read_regular_bounded, resolve_home_contained_root};
 use agentkit_core::time_hash::{format_utc_rfc3339, short_sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +25,18 @@ pub const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum recursive directory walk depth.
 pub const MAX_WALK_DEPTH: usize = 16;
+
+/// Non-transcript subdirectories inside Antigravity (`agy` v1.5+) brain directories.
+const ANTIGRAVITY_SKIP_DIRS: &[&str] = &[
+    "chunks",
+    "scratch",
+    "steps",
+    "tasks",
+    "messages",
+    "subagents",
+    "swarm",
+    ".user_uploaded",
+];
 
 /// Default maximum number of session files scanned in a single discovery pass.
 pub const DEFAULT_MAX_FILES: usize = 10_000;
@@ -126,22 +138,19 @@ pub fn discover_sessions_with_options(
     provider_filter: Option<AgentKind>,
     options: ScanOptions,
 ) -> Result<DiscoveryReport, String> {
+    let home = home_dir();
     if let Some(custom_root) = root {
-        let meta = fs::symlink_metadata(custom_root)
-            .map_err(|e| format!("cannot access root '{}': {e}", custom_root.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing symlink root '{}'", custom_root.display()));
-        }
+        resolve_root_entry(custom_root, &home)?;
         let hint = detect_provider_from_path(custom_root);
-        let report = discover_sessions_in_roots_with_options(
+        let report = discover_sessions_in_roots_with_home_and_options(
             &[(custom_root.to_path_buf(), hint)],
             provider_filter,
+            &home,
             options,
         );
         return Ok(report);
     }
 
-    let home = home_dir();
     let mut roots = Vec::new();
     for &kind in AgentKind::all() {
         if let Some(filter) = provider_filter
@@ -153,9 +162,10 @@ pub fn discover_sessions_with_options(
             roots.push((dir, Some(kind)));
         }
     }
-    Ok(discover_sessions_in_roots_with_options(
+    Ok(discover_sessions_in_roots_with_home_and_options(
         &roots,
         provider_filter,
+        &home,
         options,
     ))
 }
@@ -174,6 +184,50 @@ pub fn discover_sessions_in_roots(
 pub fn discover_sessions_in_roots_with_options(
     roots: &[(PathBuf, Option<AgentKind>)],
     provider_filter: Option<AgentKind>,
+    options: ScanOptions,
+) -> DiscoveryReport {
+    let home = home_dir();
+    discover_sessions_in_roots_with_home_and_options(roots, provider_filter, &home, options)
+}
+
+enum ResolvedRoot {
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+fn resolve_root_entry(root_path: &Path, home: &Path) -> Result<ResolvedRoot, String> {
+    match resolve_home_contained_root(root_path, home) {
+        Ok(dir) => Ok(ResolvedRoot::Dir(dir)),
+        Err(dir_err) => {
+            if let Ok(meta) = fs::symlink_metadata(root_path)
+                && meta.file_type().is_file()
+                && let Some(file_name) = root_path.file_name()
+            {
+                let parent = root_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let resolved_parent = resolve_home_contained_root(parent, home)?;
+                let resolved_file = resolved_parent.join(file_name);
+                let fmeta = fs::symlink_metadata(&resolved_file)
+                    .map_err(|e| format!("cannot stat '{}': {e}", resolved_file.display()))?;
+                if !fmeta.file_type().is_file() {
+                    return Err(format!(
+                        "refusing non-regular file '{}'",
+                        resolved_file.display()
+                    ));
+                }
+                return Ok(ResolvedRoot::File(resolved_file));
+            }
+            Err(dir_err)
+        }
+    }
+}
+
+fn discover_sessions_in_roots_with_home_and_options(
+    roots: &[(PathBuf, Option<AgentKind>)],
+    provider_filter: Option<AgentKind>,
+    home: &Path,
     options: ScanOptions,
 ) -> DiscoveryReport {
     let mut report = DiscoveryReport::default();
@@ -205,50 +259,63 @@ pub fn discover_sessions_in_roots_with_options(
         };
 
         status.exists = true;
-        if meta.file_type().is_symlink() {
-            status.is_symlink = true;
-            status.error = Some("refusing symlink root".to_string());
-            report.symlinks_skipped += 1;
-            report
-                .warnings
-                .push(format!("skipped symlink root '{}'", root_path.display()));
-            report.roots_checked.push(status);
-            continue;
-        }
+        let resolved = match resolve_root_entry(root_path, home) {
+            Ok(r) => r,
+            Err(err) => {
+                let is_sym = meta.file_type().is_symlink() || err.contains("symlink");
+                status.is_symlink = is_sym;
+                if is_sym {
+                    report.symlinks_skipped += 1;
+                }
+                status.error = Some(err.clone());
+                report
+                    .warnings
+                    .push(format!("skipped root '{}': {err}", root_path.display()));
+                report.roots_checked.push(status);
+                continue;
+            }
+        };
 
         let before_count = report.sessions.len();
-        if meta.file_type().is_file() {
-            status.readable = true;
-            ingest_candidate_file(
-                root_path,
-                *provider_hint,
-                provider_filter,
-                options,
-                &mut report,
-            );
-        } else if meta.file_type().is_dir() {
-            match fs::read_dir(root_path) {
-                Ok(_) => {
-                    status.readable = true;
-                    walk_directory(
-                        root_path,
-                        *provider_hint,
-                        provider_filter,
-                        0,
-                        options,
-                        &mut report,
-                    );
-                }
-                Err(e) => {
-                    status.error = Some(format!("cannot read directory: {e}"));
-                    report.warnings.push(format!(
-                        "cannot read directory '{}': {e}",
-                        root_path.display()
-                    ));
+        match resolved {
+            ResolvedRoot::File(resolved_file) => {
+                status.readable = true;
+                let effective_hint = (*provider_hint)
+                    .or_else(|| detect_provider_from_path(root_path))
+                    .or_else(|| detect_provider_from_path(&resolved_file));
+                ingest_candidate_file(
+                    &resolved_file,
+                    effective_hint,
+                    provider_filter,
+                    options,
+                    &mut report,
+                );
+            }
+            ResolvedRoot::Dir(resolved_dir) => {
+                let effective_hint = (*provider_hint)
+                    .or_else(|| detect_provider_from_path(root_path))
+                    .or_else(|| detect_provider_from_path(&resolved_dir));
+                match fs::read_dir(&resolved_dir) {
+                    Ok(_) => {
+                        status.readable = true;
+                        walk_directory(
+                            &resolved_dir,
+                            effective_hint,
+                            provider_filter,
+                            0,
+                            options,
+                            &mut report,
+                        );
+                    }
+                    Err(e) => {
+                        status.error = Some(format!("cannot read directory: {e}"));
+                        report.warnings.push(format!(
+                            "cannot read directory '{}': {e}",
+                            resolved_dir.display()
+                        ));
+                    }
                 }
             }
-        } else {
-            status.error = Some("not a regular file or directory".to_string());
         }
 
         status.sessions_found = report.sessions.len().saturating_sub(before_count);
@@ -273,6 +340,65 @@ pub fn discover_sessions_in_roots_with_options(
     }
 
     report
+}
+
+fn is_antigravity_non_transcript_dir(
+    dir_path: &Path,
+    dir_name: &str,
+    inherited_hint: Option<AgentKind>,
+) -> bool {
+    if !ANTIGRAVITY_SKIP_DIRS.contains(&dir_name) {
+        return false;
+    }
+    if inherited_hint == Some(AgentKind::Antigravity) || dir_name == ".user_uploaded" {
+        return true;
+    }
+    dir_path.ancestors().skip(1).any(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".system_generated")
+    })
+}
+
+/// When both `transcript.jsonl` and `transcript_full.jsonl` exist as regular files in the same
+/// directory (Antigravity `.system_generated/logs/`), decide which sibling to skip so a single
+/// conversation is never emitted twice.
+fn redundant_antigravity_transcript_name(
+    children: &[PathBuf],
+    max_file_bytes: usize,
+) -> Option<&'static str> {
+    let mut compact_meta: Option<fs::Metadata> = None;
+    let mut full_meta: Option<fs::Metadata> = None;
+
+    for child in children {
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "transcript.jsonl" {
+            if let Ok(m) = fs::symlink_metadata(child)
+                && m.file_type().is_file()
+            {
+                compact_meta = Some(m);
+            }
+        } else if name == "transcript_full.jsonl"
+            && let Ok(m) = fs::symlink_metadata(child)
+            && m.file_type().is_file()
+        {
+            full_meta = Some(m);
+        }
+    }
+
+    let (compact, full) = (compact_meta?, full_meta?);
+    let full_usable = full.len() > 0 && full.len() <= max_file_bytes as u64;
+    if full_usable {
+        Some("transcript.jsonl")
+    } else if compact.len() > 0 && compact.len() <= max_file_bytes as u64 {
+        Some("transcript_full.jsonl")
+    } else if full.len() <= max_file_bytes as u64 {
+        Some("transcript.jsonl")
+    } else {
+        Some("transcript_full.jsonl")
+    }
 }
 
 fn walk_directory(
@@ -319,6 +445,9 @@ fn walk_directory(
     }
     children.sort();
 
+    let skip_sibling_transcript =
+        redundant_antigravity_transcript_name(&children, options.max_file_bytes);
+
     for path in children {
         if report.limit_reached {
             return;
@@ -343,7 +472,8 @@ fn walk_directory(
 
         if ft.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && matches!(name, ".git" | "node_modules" | "target")
+                && (matches!(name, ".git" | "node_modules" | "target")
+                    || is_antigravity_non_transcript_dir(&path, name, inherited_hint))
             {
                 continue;
             }
@@ -357,6 +487,11 @@ fn walk_directory(
                 report,
             );
         } else if ft.is_file() && is_session_extension(&path) {
+            if let Some(skip_name) = skip_sibling_transcript
+                && path.file_name().and_then(|n| n.to_str()) == Some(skip_name)
+            {
+                continue;
+            }
             let file_hint = detect_provider_from_path(&path).or(inherited_hint);
             ingest_candidate_file(&path, file_hint, provider_filter, options, report);
         }
@@ -617,7 +752,10 @@ pub fn detect_provider_from_path(path: &Path) -> Option<AgentKind> {
     {
         return Some(AgentKind::GeminiCli);
     }
-    if lower_parts.iter().any(|p| p == ".cursor" || p == "cursor") {
+    if lower_parts
+        .iter()
+        .any(|p| p == ".cursor" || p == "cursor" || p == "agent-transcripts")
+    {
         return Some(AgentKind::Cursor);
     }
     if lower_parts
@@ -649,9 +787,19 @@ pub fn detect_jsonl_provider(values: &[Value], path_hint: Option<AgentKind>) -> 
             "response_item" | "event_msg" | "turn_context" => {
                 codex_score += 5;
             }
+            "compacted" => {
+                if v.get("payload").is_some() {
+                    codex_score += 3;
+                }
+            }
             "user_message" | "model_response" | "tool_call" | "tool_response"
-            | "system_message" => {
+            | "system_message" | "USER_INPUT" | "PLANNER_RESPONSE" | "SYSTEM_MESSAGE" => {
                 agy_score += 5;
+            }
+            "GENERIC" => {
+                if v.get("step_index").is_some() || v.get("source").is_some() {
+                    agy_score += 4;
+                }
             }
             "summary" | "file-history-snapshot" | "progress" => {
                 claude_score += 3;
@@ -882,19 +1030,61 @@ fn parse_codex_jsonl(values: &[Value], path: &Path) -> Option<NormalizedSession>
             cwd = extract_str(v, &["cwd"]);
         }
 
+        if typ == "turn_context" {
+            if let Some(p) = payload
+                && cwd.is_none()
+            {
+                cwd = extract_str(p, &["cwd", "workdir", "working_dir"]);
+            }
+            continue;
+        }
+
+        if typ == "compacted" {
+            let summary_src = payload.unwrap_or(v);
+            if let Some(text) = extract_codex_message_text(summary_src) {
+                push_turn_dedup(
+                    &mut turns,
+                    Turn {
+                        role: "system".to_string(),
+                        timestamp: extract_timestamp(summary_src, &["timestamp"]).or(top_ts),
+                        text,
+                        tool_calls: Vec::new(),
+                    },
+                );
+            }
+            continue;
+        }
+
         if typ == "response_item"
             && let Some(p) = payload
         {
             let p_type = p.get("type").and_then(Value::as_str).unwrap_or("");
             let ts = extract_timestamp(p, &["timestamp"]).or(top_ts);
             match p_type {
-                "function_call" | "custom_tool_call" | "tool_call" | "local_shell_call" => {
+                "function_call" | "custom_tool_call" | "tool_call" | "local_shell_call"
+                | "web_search_call" => {
                     let tool_name = extract_str(p, &["name", "tool", "tool_name"])
                         .unwrap_or_else(|| p_type.to_string());
                     attach_tool_call(&mut turns, tool_name, ts);
                 }
                 "function_call_output" | "custom_tool_call_output" => {
-                    if let Some(output) = extract_str(p, &["output", "content", "text"]) {
+                    let mut text_parts = Vec::new();
+                    let mut tool_calls = Vec::new();
+                    let mut unused = false;
+                    if let Some(out_val) = p
+                        .get("output")
+                        .or_else(|| p.get("content"))
+                        .or_else(|| p.get("text"))
+                    {
+                        extract_content_and_tools(
+                            out_val,
+                            &mut text_parts,
+                            &mut tool_calls,
+                            &mut unused,
+                        );
+                    }
+                    let output = join_text_parts(&text_parts);
+                    if !output.is_empty() {
                         push_turn_dedup(
                             &mut turns,
                             Turn {
@@ -906,6 +1096,52 @@ fn parse_codex_jsonl(values: &[Value], path: &Path) -> Option<NormalizedSession>
                         );
                     }
                 }
+                "agent_message" | "assistant_message" | "user_message" | "system_message" => {
+                    let role = normalize_role(p_type);
+                    let mut text_parts = Vec::new();
+                    let mut tool_calls = Vec::new();
+                    let mut unused = false;
+                    if let Some(content) = p
+                        .get("message")
+                        .or_else(|| p.get("content"))
+                        .or_else(|| p.get("text"))
+                        .or_else(|| p.get("parts"))
+                    {
+                        extract_content_and_tools(
+                            content,
+                            &mut text_parts,
+                            &mut tool_calls,
+                            &mut unused,
+                        );
+                    }
+                    extract_tool_call_list(p, &mut tool_calls);
+                    let text = join_text_parts(&text_parts);
+                    if !text.is_empty() || !tool_calls.is_empty() {
+                        push_turn_dedup(
+                            &mut turns,
+                            Turn {
+                                role,
+                                timestamp: ts,
+                                text,
+                                tool_calls,
+                            },
+                        );
+                    }
+                }
+                "compacted" => {
+                    if let Some(text) = extract_codex_message_text(p) {
+                        push_turn_dedup(
+                            &mut turns,
+                            Turn {
+                                role: "system".to_string(),
+                                timestamp: ts,
+                                text,
+                                tool_calls: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                "reasoning" => {}
                 _ => {
                     if let Some(turn) = parse_role_content_object(p, ts) {
                         push_turn_dedup(&mut turns, turn);
@@ -988,6 +1224,59 @@ fn parse_codex_jsonl(values: &[Value], path: &Path) -> Option<NormalizedSession>
     )
 }
 
+fn extract_codex_message_text(v: &Value) -> Option<String> {
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut unused = false;
+    if let Some(content) = v
+        .get("message")
+        .or_else(|| v.get("content"))
+        .or_else(|| v.get("text"))
+        .or_else(|| v.get("summary"))
+    {
+        extract_content_and_tools(content, &mut text_parts, &mut tool_calls, &mut unused);
+    }
+    let joined = join_text_parts(&text_parts);
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+/// Derive an Antigravity `<conv-id>` session identifier from `.system_generated/logs/transcript*.jsonl`
+/// or `<conv-id>/transcript*.jsonl` paths when the JSON lines omit an explicit session ID.
+fn antigravity_session_id_from_path(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let parent_name = parent.file_name().and_then(|n| n.to_str())?;
+
+    // Standard `agy` v1.5+ layout: `<brain>/<conv-id>/.system_generated/logs/transcript[_full].jsonl`
+    if parent_name == "logs"
+        && let Some(grandparent) = parent.parent()
+        && grandparent.file_name().and_then(|n| n.to_str()) == Some(".system_generated")
+        && let Some(conv_dir) = grandparent.parent()
+        && let Some(conv_id) = conv_dir.file_name().and_then(|n| n.to_str())
+    {
+        let trimmed = conv_id.trim();
+        if !trimmed.is_empty() && trimmed != "brain" {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    // Simplified layout: `<brain>/<conv-id>/transcript[_full].jsonl`
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && (stem.eq_ignore_ascii_case("transcript") || stem.eq_ignore_ascii_case("transcript_full"))
+        && !matches!(parent_name, "logs" | "brain" | ".system_generated")
+    {
+        let trimmed = parent_name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    None
+}
+
 fn parse_antigravity_jsonl(values: &[Value], path: &Path) -> Option<NormalizedSession> {
     let mut id: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -1021,6 +1310,98 @@ fn parse_antigravity_jsonl(values: &[Value], path: &Path) -> Option<NormalizedSe
         if typ == "session_meta" {
             if started_at.is_none() {
                 started_at = ts;
+            }
+            continue;
+        }
+
+        // Antigravity (`agy` v1.5+) structured transcript event types.
+        if typ == "SYSTEM_MESSAGE" {
+            continue;
+        }
+
+        if typ == "USER_INPUT" {
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            let mut unused = false;
+            if let Some(c) = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("parts"))
+            {
+                extract_content_and_tools(c, &mut text_parts, &mut tool_calls, &mut unused);
+            }
+            let text = join_text_parts(&text_parts);
+            if !text.is_empty() {
+                turns.push(Turn {
+                    role: "user".to_string(),
+                    timestamp: ts,
+                    text,
+                    tool_calls,
+                });
+            }
+            continue;
+        }
+
+        if typ == "PLANNER_RESPONSE" {
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            let mut unused = false;
+            if let Some(c) = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("parts"))
+            {
+                extract_content_and_tools(c, &mut text_parts, &mut tool_calls, &mut unused);
+            }
+            extract_tool_call_list(v, &mut tool_calls);
+            let mut text = join_text_parts(&text_parts);
+            if text.is_empty()
+                && tool_calls.is_empty()
+                && let Some(thinking) = extract_str(v, &["thinking"])
+            {
+                text = thinking;
+            }
+            if !text.is_empty() || !tool_calls.is_empty() {
+                turns.push(Turn {
+                    role: "assistant".to_string(),
+                    timestamp: ts,
+                    text,
+                    tool_calls,
+                });
+            }
+            continue;
+        }
+
+        if typ == "GENERIC" {
+            let source = v.get("source").and_then(Value::as_str).unwrap_or("");
+            let role = match source.trim().to_ascii_uppercase().as_str() {
+                "SYSTEM" | "SYSTEM_SDK" => continue,
+                "USER" | "USER_EXPLICIT" => "user",
+                "TOOL" => "tool",
+                _ => "assistant",
+            };
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            let mut unused = false;
+            if let Some(c) = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("parts"))
+            {
+                extract_content_and_tools(c, &mut text_parts, &mut tool_calls, &mut unused);
+            }
+            extract_tool_call_list(v, &mut tool_calls);
+            let text = join_text_parts(&text_parts);
+            if !text.is_empty() || !tool_calls.is_empty() {
+                turns.push(Turn {
+                    role: role.to_string(),
+                    timestamp: ts,
+                    text,
+                    tool_calls,
+                });
             }
             continue;
         }
@@ -1094,8 +1475,10 @@ fn parse_antigravity_jsonl(values: &[Value], path: &Path) -> Option<NormalizedSe
         }
     }
 
+    let resolved_id = id.or_else(|| antigravity_session_id_from_path(path));
+
     finalize_session(
-        id,
+        resolved_id,
         AgentKind::Antigravity,
         path,
         explicit_title,
@@ -1278,6 +1661,9 @@ fn parse_role_content_object(v: &Value, timestamp: Option<String>) -> Option<Tur
         );
     }
     extract_tool_call_list(v, &mut tool_calls);
+    if let Some(msg) = v.get("message") {
+        extract_tool_call_list(msg, &mut tool_calls);
+    }
 
     if only_tool_results && tool_calls.is_empty() {
         role = "tool".to_string();
@@ -1965,6 +2351,280 @@ not-valid-json-line
                 .iter()
                 .any(|w| w.contains("max_total_bytes"))
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_real_antigravity_v15_schema_and_derives_conv_id() {
+        let raw = concat!(
+            r#"{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-09T06:35:22Z","content":"SessionStart hook"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-09T06:35:12Z","content":"Audit symlink containment across crates."}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T06:35:26Z","model":"gemini-4-neon-xhigh","input_tokens":12942,"cache_read_tokens":0,"output_tokens":1956,"thinking":"Inspecting fs.rs first.","tool_calls":[{"name":"read_file","args":{"Path":"fs.rs"}}]}"#,
+            "\n",
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-09T06:35:41Z","content":"Read 176 lines of fs.rs"}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T06:36:00Z","model":"gemini-4-neon-xhigh","input_tokens":500,"cache_read_tokens":10000,"output_tokens":120,"thinking":"Pure thinking step with no content or tools."}"#,
+            "\n",
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T06:36:14Z","model":"gemini-4-neon-xhigh","input_tokens":400,"cache_read_tokens":12000,"output_tokens":200,"content":"All symlink checks verified."}"#,
+            "\n",
+        );
+
+        let path = Path::new(
+            "/Users/example/.gemini/antigravity-cli/brain/97039c52-5c42-4d30-95ad-36f6ad1ddedf/.system_generated/logs/transcript_full.jsonl",
+        );
+        // Pass provider_hint = None to verify structural detection works without path hints too.
+        let outcome = parse_session_content(raw, path, None);
+        assert_eq!(outcome.malformed_lines, 0);
+        assert_eq!(outcome.sessions.len(), 1);
+        let s = &outcome.sessions[0];
+        assert_eq!(s.provider, AgentKind::Antigravity);
+        assert_eq!(s.id, "97039c52-5c42-4d30-95ad-36f6ad1ddedf");
+        // SYSTEM_MESSAGE skipped; USER_INPUT + 3 PLANNER_RESPONSE + GENERIC = 5 turns.
+        assert_eq!(s.turns.len(), 5);
+        assert_eq!(s.turns[0].role, "user");
+        assert_eq!(s.turns[0].text, "Audit symlink containment across crates.");
+        assert_eq!(s.turns[1].role, "assistant");
+        assert_eq!(s.turns[1].tool_calls, vec!["read_file"]);
+        assert_eq!(s.turns[2].role, "assistant");
+        assert_eq!(s.turns[2].text, "Read 176 lines of fs.rs");
+        assert_eq!(s.turns[3].role, "assistant");
+        assert_eq!(
+            s.turns[3].text,
+            "Pure thinking step with no content or tools."
+        );
+        assert_eq!(s.turns[4].role, "assistant");
+        assert_eq!(s.turns[4].text, "All symlink checks verified.");
+    }
+
+    #[test]
+    fn antigravity_brain_walk_skips_transient_dirs_and_deduplicates_transcripts() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("agentlog-agy-dedup-{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let conv = base
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-dedup-123");
+        let logs = conv.join(".system_generated").join("logs");
+        fs::create_dir_all(logs.join("chunks").join("transcript")).unwrap();
+        for noisy in [
+            conv.join(".system_generated").join("messages"),
+            conv.join(".system_generated").join("steps"),
+            conv.join(".system_generated").join("tasks"),
+            conv.join(".system_generated").join("swarm"),
+            conv.join(".system_generated").join("subagents"),
+            conv.join("scratch"),
+            conv.join(".user_uploaded"),
+        ] {
+            fs::create_dir_all(&noisy).unwrap();
+            fs::write(noisy.join("corrupt.jsonl"), b"{{{not valid json\n").unwrap();
+        }
+        fs::write(
+            logs.join("chunks")
+                .join("transcript")
+                .join("00000000.jsonl"),
+            b"{{{chunk garbage\n",
+        )
+        .unwrap();
+
+        let compact = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-09T06:00:00Z","content":"Compact prompt"}"#,
+            "\n"
+        );
+        let full = concat!(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-09T06:00:00Z","content":"Full prompt with extra detail"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-09T06:00:05Z","model":"gemini-4-neon-xhigh","input_tokens":100,"output_tokens":50,"content":"Full reply"}"#,
+            "\n"
+        );
+        fs::write(logs.join("transcript.jsonl"), compact).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), full).unwrap();
+
+        // 1. Default cap: prefers `transcript_full.jsonl`, emits 1 session, 0 malformed lines.
+        let report =
+            discover_sessions_with_options(Some(&conv), None, ScanOptions::default()).unwrap();
+        assert_eq!(report.sessions.len(), 1);
+        assert_eq!(report.files_scanned, 1);
+        assert_eq!(report.malformed_lines, 0);
+        assert_eq!(report.sessions[0].provider, AgentKind::Antigravity);
+        assert_eq!(report.sessions[0].id, "conv-dedup-123");
+        assert!(
+            report.sessions[0]
+                .source_path
+                .ends_with("transcript_full.jsonl")
+        );
+        assert_eq!(report.sessions[0].turns.len(), 2);
+
+        // 2. Tight cap where `transcript_full.jsonl` exceeds `max_file_bytes` but `transcript.jsonl` fits:
+        //    cleanly falls back to `transcript.jsonl` with 1 session and 0 malformed lines.
+        let fallback_cap = compact.len() + 8;
+        assert!(full.len() > fallback_cap);
+        let fallback_report = discover_sessions_with_options(
+            Some(&conv),
+            None,
+            ScanOptions {
+                max_file_bytes: fallback_cap,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_report.sessions.len(), 1);
+        assert_eq!(fallback_report.malformed_lines, 0);
+        assert_eq!(fallback_report.oversized_files, 0);
+        assert!(
+            fallback_report.sessions[0]
+                .source_path
+                .ends_with("transcript.jsonl")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_codex_v0154_response_item_agent_message_custom_tool_call_and_compacted() {
+        let raw = concat!(
+            r#"{"type":"session_meta","timestamp":"2026-12-08T10:00:00Z","payload":{"id":"codex-v154-01","cwd":"/work/core"}}"#,
+            "\n",
+            r#"{"type":"turn_context","timestamp":"2026-12-08T10:00:01Z","payload":{"cwd":"/work/core","model":"gpt-5.4"}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Patch the parser."}]}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:03Z","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"private chain of thought"}]}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:04Z","payload":{"type":"agent_message","message":"Applying the parser fix now."}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:05Z","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch"}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:06Z","payload":{"type":"custom_tool_call_output","output":"Success. Updated 1 file."}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:07Z","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}"}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:08Z","payload":{"type":"function_call_output","output":[{"type":"input_text","text":"12 passed"}]}}"#,
+            "\n",
+            r#"{"type":"compacted","timestamp":"2026-12-08T10:00:09Z","payload":{"message":"Earlier context compacted.","replacement_history":[]}}"#,
+            "\n",
+            r#"{"type":"response_item","timestamp":"2026-12-08T10:00:10Z","payload":{"type":"compacted","message":""}}"#,
+            "\n",
+        );
+
+        let outcome = parse_session_content(raw, Path::new("/tmp/rollout-v154.jsonl"), None);
+        assert_eq!(outcome.malformed_lines, 0);
+        assert_eq!(outcome.sessions.len(), 1);
+        let s = &outcome.sessions[0];
+        assert_eq!(s.provider, AgentKind::Codex);
+        assert_eq!(s.id, "codex-v154-01");
+        // Verify no bogus `reasoning` or `compacted` roles exist.
+        assert!(
+            s.turns
+                .iter()
+                .all(|t| matches!(t.role.as_str(), "user" | "assistant" | "tool" | "system"))
+        );
+        // user -> assistant(agent_message + apply_patch) -> tool(Success) -> assistant(exec_command) -> tool(12 passed) -> system(compacted)
+        assert_eq!(s.turns.len(), 6);
+        assert_eq!(s.turns[0].role, "user");
+        assert_eq!(s.turns[1].role, "assistant");
+        assert_eq!(s.turns[1].text, "Applying the parser fix now.");
+        assert_eq!(s.turns[1].tool_calls, vec!["apply_patch"]);
+        assert_eq!(s.turns[2].role, "tool");
+        assert_eq!(s.turns[2].text, "Success. Updated 1 file.");
+        assert_eq!(s.turns[3].role, "assistant");
+        assert_eq!(s.turns[3].tool_calls, vec!["exec_command"]);
+        assert_eq!(s.turns[4].role, "tool");
+        assert_eq!(s.turns[4].text, "12 passed");
+        assert_eq!(s.turns[5].role, "system");
+        assert_eq!(s.turns[5].text, "Earlier context compacted.");
+    }
+
+    #[test]
+    fn parses_cursor_agent_transcripts_role_only_jsonl() {
+        let raw = concat!(
+            r#"{"role":"user","message":{"content":[{"type":"text","text":"Refactor router middleware"}]}}"#,
+            "\n",
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"Updated router middleware handlers."}]}}"#,
+            "\n",
+            r#"{"role":"user","content":"Add unit coverage"}"#,
+            "\n",
+        );
+        let path = Path::new(
+            "/Users/example/.cursor/projects/demo-repo/agent-transcripts/cur-sid-42/cur-sid-42.jsonl",
+        );
+        let hint = detect_provider_from_path(path);
+        assert_eq!(hint, Some(AgentKind::Cursor));
+
+        let outcome = parse_session_content(raw, path, hint);
+        assert_eq!(outcome.malformed_lines, 0);
+        assert_eq!(outcome.sessions.len(), 1);
+        let s = &outcome.sessions[0];
+        assert_eq!(s.provider, AgentKind::Cursor);
+        assert_eq!(s.id, "cur-sid-42");
+        assert_eq!(s.turns.len(), 3);
+        assert_eq!(s.turns[0].role, "user");
+        assert_eq!(s.turns[0].text, "Refactor router middleware");
+        assert_eq!(s.turns[1].role, "assistant");
+        assert_eq!(s.turns[1].text, "Updated router middleware handlers.");
+        assert_eq!(s.turns[2].role, "user");
+        assert_eq!(s.turns[2].text, "Add unit coverage");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_allows_in_home_symlink_root_and_rejects_escape_and_descendant_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("agentlog-symlink-roots-{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let real_claude = home.join("personal-os").join("infra").join("claude");
+        let real_projects = real_claude.join("projects");
+        let outside = base.join("outside");
+        fs::create_dir_all(&real_projects).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(
+            real_projects.join("good.jsonl"),
+            r#"{"type":"user","sessionId":"stow-ok-1","timestamp":"2026-12-09T01:00:00Z","message":{"role":"user","content":"Hello from GNU Stow home"}}"#,
+        )
+        .unwrap();
+        let outside_file = outside.join("secret.jsonl");
+        fs::write(
+            &outside_file,
+            r#"{"type":"user","sessionId":"secret-outside","timestamp":"2026-12-09T01:00:00Z","message":{"role":"user","content":"MUST NOT BE READ"}}"#,
+        )
+        .unwrap();
+
+        // In-home Stow symlinked ancestor `~/.claude -> ~/personal-os/infra/claude`
+        let dot_claude = home.join(".claude");
+        symlink(&real_claude, &dot_claude).unwrap();
+        // Descendant symlink inside the allowed root must still be skipped!
+        symlink(&outside_file, real_projects.join("descendant-link.jsonl")).unwrap();
+        // Escaping symlink root `~/.escape -> outside`
+        let escape_root = home.join(".escape");
+        symlink(&outside, &escape_root).unwrap();
+
+        let report = discover_sessions_in_roots_with_home_and_options(
+            &[
+                (dot_claude.join("projects"), Some(AgentKind::ClaudeCode)),
+                (escape_root.clone(), Some(AgentKind::Codex)),
+            ],
+            None,
+            &home,
+            ScanOptions::default(),
+        );
+
+        assert_eq!(report.sessions.len(), 1);
+        assert_eq!(report.sessions[0].id, "stow-ok-1");
+        assert_eq!(report.sessions[0].provider, AgentKind::ClaudeCode);
+        // 1 descendant symlink + 1 rejected escaping root symlink
+        assert_eq!(report.symlinks_skipped, 2);
+        assert!(report.roots_checked[0].readable);
+        assert!(report.roots_checked[0].error.is_none());
+        assert!(report.roots_checked[1].is_symlink);
+        assert!(report.roots_checked[1].error.is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

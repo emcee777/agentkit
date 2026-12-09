@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.3] - 2026-12-08
+
+### Added
+- Shared `agentkit_core::fs::resolve_home_contained_root` helper permitting `$HOME`-contained dotfiles symlinks (GNU Stow/chezmoi) across `agentlog`, `agentmeter`, and `agentmem` while strictly rejecting escapes outside `$HOME`, prefix collisions, `..` traversal, broken symlinks, and descendant symlinks.
+- Real-world Antigravity CLI v1.5+ transcript & telemetry support in `agentlog` and `agentmeter` (`USER_INPUT`, `PLANNER_RESPONSE` top-level `input_tokens`/`output_tokens`/`cache_read_tokens`, `GENERIC`, `SYSTEM_MESSAGE`, `<conv-id>` path derivation, `transcript.jsonl` vs `transcript_full.jsonl` deduplication, and transient subdir skipping for `chunks`/`scratch`/`steps`/`tasks`/`messages`/`subagents`/`swarm`/`.user_uploaded`).
+- Explicit Gemini 4 pricing entries (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-pro-orchestrator`) in `agentmeter`.
+- Cursor `~/.cursor/projects/*/agent-transcripts/<sid>/<sid>.jsonl` discovery and role-only JSONL parsing in `agentkit-core` + `agentlog`, plus Codex v0.154 `response_item` (`agent_message`, `custom_tool_call`, `compacted`) coverage.
+- Wrapper-hook detection (`agentshield-guard.sh`, `agentshield-hook.sh`) in `agentshield::install::is_configured` and `agentkit doctor`, preserving custom hook dispatchers on install/uninstall.
+- Untainted `$HOME/` and `${HOME}/` command-path resolution with `home_tainted` dataflow tracking in `agentshield`'s shell normalizer (eliminating false positives on `"$HOME/.claude/scripts/..."` while keeping tainted/dynamic `HOME` fail-closed; security corpus expanded to 236 cases: 161/161 catch, 0/75 FP).
+
+### Security & Fixes
+- Harden `agentshield` audit log creation (`audit.rs`): create parent config dirs at `0700`, create `audit.jsonl` atomically with `O_CREAT | O_EXCL` + `0600` + `O_NOFOLLOW`, tighten legacy regular files via `(dev, ino)`-verified `fchmod(fd, 0o600)`, preserve `0600` on `audit.jsonl.1` rotation, and refuse symlinked rotation targets.
+- Skip `.trash`, `.git`, `node_modules`, `target`, `.venv`, `venv`, `__pycache__`, `dist`, and `build` in `agentmem skills scan` so trashed copies never cause false `duplicate_skill_name` errors.
+- Sync workspace `Cargo.toml` version to `1.0.3` across all 9 crates.
+
+---
+
 ## [1.0.2] - 2026-12-08
 
 ### Fixed

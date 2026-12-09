@@ -56,6 +56,7 @@ pub struct NormalizedProgram {
 struct VirtualState {
     cwd: Option<PathBuf>,
     home: PathBuf,
+    home_tainted: bool,
     safe_temp_vars: BTreeSet<String>,
     literal_vars: BTreeMap<String, String>,
     env_tmpdir: Option<String>,
@@ -67,6 +68,7 @@ impl VirtualState {
         Self {
             cwd: Some(normalize_lexical_path(&ctx.cwd)),
             home: normalize_lexical_path(&ctx.home),
+            home_tainted: false,
             safe_temp_vars: BTreeSet::new(),
             literal_vars: BTreeMap::new(),
             env_tmpdir: ctx.env_tmpdir.clone(),
@@ -84,8 +86,25 @@ impl VirtualState {
         if !value.has_expansion && !value.value.is_empty() && value.value.len() <= 256 {
             self.literal_vars
                 .insert(name.to_string(), value.value.clone());
+            if name == "HOME" {
+                self.home_tainted = false;
+            }
         } else {
             self.literal_vars.remove(name);
+            if name == "HOME" {
+                self.home_tainted = true;
+            }
+        }
+    }
+
+    fn taint_home(&mut self) {
+        self.home_tainted = true;
+        self.literal_vars.remove("HOME");
+    }
+
+    fn merge_branch_home(&mut self, branch: &VirtualState) {
+        if branch.home_tainted || branch.literal_vars.get("HOME") != self.literal_vars.get("HOME") {
+            self.taint_home();
         }
     }
 
@@ -96,18 +115,51 @@ impl VirtualState {
             return word.clone();
         }
         let s = word.value.as_str();
-        if let Some(var_name) = extract_exact_var_ref(s) {
-            if let Some(val) = self.literal_vars.get(var_name) {
+        if let Some(var_name) = extract_exact_var_ref(s)
+            && let Some(val) = self.literal_vars.get(var_name)
+        {
+            return Word {
+                raw: word.raw.clone(),
+                value: val.clone(),
+                was_quoted: word.was_quoted,
+                has_expansion: false,
+                has_unquoted_glob: false,
+                substitutions: word.substitutions.clone(),
+            };
+        }
+
+        // Resolve concrete `$HOME/<suffix>` / `${HOME}/<suffix>` paths when `HOME` is untainted,
+        // no command substitutions or secondary expansions exist in the suffix, and the suffix is
+        // a non-empty, non-wildcard path (preserving `$HOME/` and `$HOME/*` catastrophic checks).
+        if !self.home_tainted
+            && word.substitutions.is_empty()
+            && !word.has_unquoted_glob
+            && let Some(suffix) = s
+                .strip_prefix("$HOME/")
+                .or_else(|| s.strip_prefix("${HOME}/"))
+            && !suffix.is_empty()
+            && suffix != "*"
+            && !suffix.contains('$')
+            && !suffix.contains('`')
+        {
+            let home_str = self
+                .literal_vars
+                .get("HOME")
+                .map(String::as_str)
+                .unwrap_or_else(|| self.home.to_str().unwrap_or(""));
+            if !home_str.is_empty() && !home_str.contains('$') && !home_str.contains('`') {
+                let base = home_str.trim_end_matches('/');
                 return Word {
                     raw: word.raw.clone(),
-                    value: val.clone(),
+                    value: format!("{base}/{suffix}"),
                     was_quoted: word.was_quoted,
                     has_expansion: false,
-                    has_unquoted_glob: false,
+                    has_unquoted_glob: word.has_unquoted_glob,
                     substitutions: word.substitutions.clone(),
                 };
             }
         }
+
         word.clone()
     }
 }
@@ -139,14 +191,20 @@ fn walk_node(node: &AstNode, state: &mut VirtualState, origin: &str, out: &mut N
             let mut prev_cwd = state.cwd.clone();
             walk_node(first, state, origin, out);
             let mut cwd_changed = state.cwd != prev_cwd;
+            let mut home_changed_conditionally = false;
             for (op, next) in rest {
                 match op {
                     ListOp::Or => {
                         // In `cd /tmp || rm -rf foo`, the `||` branch executes ONLY if `cd` failed,
                         // so we conservatively mark cwd unknown in the fallback branch.
+                        if home_changed_conditionally {
+                            state.taint_home();
+                            home_changed_conditionally = false;
+                        }
                         let mut branch_state = state.clone();
                         branch_state.cwd = None;
                         walk_node(next, &mut branch_state, origin, out);
+                        state.merge_branch_home(&branch_state);
                         cwd_changed = false;
                     }
                     ListOp::Bg => {
@@ -157,20 +215,31 @@ fn walk_node(node: &AstNode, state: &mut VirtualState, origin: &str, out: &mut N
                     ListOp::And => {
                         // `cd /tmp/work && rm -rf out`: `&&` guarantees `cd` succeeded!
                         prev_cwd = state.cwd.clone();
+                        let prev_home = state.literal_vars.get("HOME").cloned();
                         walk_node(next, state, origin, out);
+                        if state.literal_vars.get("HOME") != prev_home.as_ref() {
+                            home_changed_conditionally = true;
+                        }
                         cwd_changed = state.cwd != prev_cwd;
                     }
                     ListOp::Seq | ListOp::Newline => {
                         // `cd /tmp/nonexistent; rm -rf .`: `;` / `\n` runs even if `cd` failed!
-                        // Never assume an unguarded `cd` succeeded.
+                        // Never assume an unguarded `cd` or conditional `&& HOME=...` succeeded.
                         if cwd_changed {
                             state.cwd = None;
+                        }
+                        if home_changed_conditionally {
+                            state.taint_home();
+                            home_changed_conditionally = false;
                         }
                         prev_cwd = state.cwd.clone();
                         walk_node(next, state, origin, out);
                         cwd_changed = state.cwd != prev_cwd;
                     }
                 }
+            }
+            if home_changed_conditionally {
+                state.taint_home();
             }
         }
         AstNode::Subshell(inner) => {
@@ -229,6 +298,7 @@ fn walk_node(node: &AstNode, state: &mut VirtualState, origin: &str, out: &mut N
             walk_node(condition, state, origin, out);
             let mut loop_state = state.clone();
             walk_node(body, &mut loop_state, origin, out);
+            state.merge_branch_home(&loop_state);
         }
         AstNode::ForLoop { var, items, body } => {
             for item in items {
@@ -244,20 +314,38 @@ fn walk_node(node: &AstNode, state: &mut VirtualState, origin: &str, out: &mut N
             let mut loop_state = state.clone();
             loop_state.safe_temp_vars.remove(var);
             loop_state.literal_vars.remove(var);
+            if var == "HOME" {
+                loop_state.taint_home();
+            }
             walk_node(body, &mut loop_state, origin, out);
+            if var == "HOME" {
+                state.taint_home();
+            } else {
+                state.merge_branch_home(&loop_state);
+            }
         }
         AstNode::IfBlock {
             branches,
             else_branch,
         } => {
-            for (cond, body) in branches {
-                walk_node(cond, state, origin, out);
+            for (idx, (cond, body)) in branches.iter().enumerate() {
+                if idx == 0 {
+                    walk_node(cond, state, origin, out);
+                } else {
+                    let prev_home = state.literal_vars.get("HOME").cloned();
+                    walk_node(cond, state, origin, out);
+                    if state.literal_vars.get("HOME") != prev_home.as_ref() {
+                        state.taint_home();
+                    }
+                }
                 let mut branch_state = state.clone();
                 walk_node(body, &mut branch_state, origin, out);
+                state.merge_branch_home(&branch_state);
             }
             if let Some(el) = else_branch {
                 let mut branch_state = state.clone();
                 walk_node(el, &mut branch_state, origin, out);
+                state.merge_branch_home(&branch_state);
             }
         }
         AstNode::CaseBlock { subject, arms } => {
@@ -272,6 +360,7 @@ fn walk_node(node: &AstNode, state: &mut VirtualState, origin: &str, out: &mut N
             for arm in arms {
                 let mut arm_state = state.clone();
                 walk_node(arm, &mut arm_state, origin, out);
+                state.merge_branch_home(&arm_state);
             }
         }
         AstNode::FunctionDef { name, body } => {
@@ -282,6 +371,7 @@ fn walk_node(node: &AstNode, state: &mut VirtualState, origin: &str, out: &mut N
             }
             let mut fn_state = state.clone();
             walk_node(body, &mut fn_state, origin, out);
+            state.merge_branch_home(&fn_state);
         }
     }
 }
@@ -338,7 +428,7 @@ fn process_simple(
                 program: String::new(),
                 args: Vec::new(),
                 assignments: cmd.assignments.clone(),
-                redirects: cmd.redirects.clone(),
+                redirects: resolve_redirects(&cmd.redirects, state),
                 wrappers: Vec::new(),
                 wrapped_in_timeout: state.in_timeout,
                 is_lookup_only: false,
@@ -375,6 +465,17 @@ fn process_simple(
                     substitutions: w.substitutions.clone(),
                 };
                 state.record_assignment(k, &val_word);
+            }
+        }
+    } else if matches!(first_val, "unset" | "read") {
+        for w in &cmd.words[1..] {
+            if w.value.starts_with('-') {
+                continue;
+            }
+            state.safe_temp_vars.remove(&w.value);
+            state.literal_vars.remove(&w.value);
+            if w.value == "HOME" || (first_val == "unset" && w.has_expansion) {
+                state.taint_home();
             }
         }
     }
@@ -447,7 +548,7 @@ fn process_simple(
         program: unwrapped.program,
         args: unwrapped.args,
         assignments: all_assignments,
-        redirects: cmd.redirects.clone(),
+        redirects: resolve_redirects(&cmd.redirects, state),
         wrappers: unwrapped.wrappers,
         wrapped_in_timeout: state.in_timeout || unwrapped.wrapped_in_timeout,
         is_lookup_only: unwrapped.is_lookup_only,
@@ -462,6 +563,27 @@ fn process_simple(
     }
 
     out.commands.push(norm);
+}
+
+fn resolve_redirects(redirects: &[Redirect], state: &VirtualState) -> Vec<Redirect> {
+    redirects
+        .iter()
+        .map(|r| {
+            let mut cloned = r.clone();
+            if matches!(
+                r.kind,
+                RedirectKind::Write
+                    | RedirectKind::Append
+                    | RedirectKind::Read
+                    | RedirectKind::ReadWrite
+                    | RedirectKind::WriteBoth
+                    | RedirectKind::AppendBoth
+            ) {
+                cloned.target = state.resolve_word_vars(&r.target);
+            }
+            cloned
+        })
+        .collect()
 }
 
 struct Unwrapped {
@@ -1755,5 +1877,270 @@ fn ast_summary(node: &AstNode) -> String {
         AstNode::Group(n) => format!("{{ {}; }}", ast_summary(n)),
         AstNode::Subshell(n) => format!("({})", ast_summary(n)),
         _ => "...".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::evaluate_command;
+    use crate::policy::Policy;
+    use crate::types::{Decision, EvalContext};
+    use std::path::PathBuf;
+
+    fn ctx() -> EvalContext {
+        EvalContext {
+            cwd: PathBuf::from("/home/dev/projects/myapp"),
+            home: PathBuf::from("/home/dev"),
+            agent: "test".to_string(),
+            session_id: None,
+            env_tmpdir: Some("/tmp".to_string()),
+        }
+    }
+
+    #[test]
+    fn resolves_untainted_home_prefixed_commands_safely() {
+        let policy = Policy::default();
+        let c = ctx();
+
+        for safe_cmd in [
+            r#""$HOME/.claude/hooks/hook-group-dispatcher.sh""#,
+            r#""$HOME/.claude/scripts/core/foo.sh" --check"#,
+            r#""${HOME}/.claude/scripts/core/foo.sh""#,
+            r#"$HOME/.claude/scripts/core/foo.sh"#,
+            r#"timeout 10 "$HOME/.claude/scripts/core/foo.sh""#,
+            r#"HOME=$(echo /bin); HOME=/home/dev; "$HOME/.claude/scripts/core/foo.sh""#,
+        ] {
+            let rep = evaluate_command(safe_cmd, &c, &policy, false);
+            assert_eq!(
+                rep.decision,
+                Decision::Allow,
+                "expected ALLOW for safe $HOME command:\n  {safe_cmd}\nfindings={:?}\nwarnings={:?}",
+                rep.findings,
+                rep.parse_warnings
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_analyzers_and_taint_tracking_on_home_prefixed_commands() {
+        let policy = Policy::default();
+        let c = ctx();
+
+        // Resolved `$HOME/bin/rm -rf /` must trigger `fs.rm-catastrophic-root`.
+        let rep1 = evaluate_command(r#""$HOME/bin/rm" -rf /"#, &c, &policy, false);
+        assert_eq!(rep1.decision, Decision::Deny);
+        assert_eq!(
+            rep1.primary_finding.as_ref().map(|f| f.rule_id.as_str()),
+            Some("fs.rm-catastrophic-root")
+        );
+
+        // Literal `HOME=/bin; "$HOME/rm" -rf /` must resolve to `/bin/rm` and deny.
+        let rep2 = evaluate_command(r#"HOME=/bin; "$HOME/rm" -rf /"#, &c, &policy, false);
+        assert_eq!(rep2.decision, Decision::Deny);
+        assert_eq!(
+            rep2.primary_finding.as_ref().map(|f| f.rule_id.as_str()),
+            Some("fs.rm-catastrophic-root")
+        );
+
+        // Resolved `$HOME/.local/bin/agentshield uninstall` must still trigger self-protection.
+        let rep_self = evaluate_command(
+            r#""$HOME/.local/bin/agentshield" uninstall --agent claude"#,
+            &c,
+            &policy,
+            false,
+        );
+        assert_eq!(rep_self.decision, Decision::Deny);
+        assert_eq!(
+            rep_self
+                .primary_finding
+                .as_ref()
+                .map(|f| f.rule_id.as_str()),
+            Some("self.agent-cannot-uninstall")
+        );
+
+        // Catastrophic `$HOME/` and `$HOME/*` targets must remain catastrophic.
+        for cat_cmd in [
+            r#"rm -rf "$HOME/""#,
+            r#"rm -rf "$HOME/*""#,
+            r#"rm -rf $HOME/*"#,
+        ] {
+            let rep = evaluate_command(cat_cmd, &c, &policy, false);
+            assert_eq!(rep.decision, Decision::Deny, "cmd={cat_cmd}");
+            assert_eq!(
+                rep.primary_finding.as_ref().map(|f| f.rule_id.as_str()),
+                Some("fs.rm-catastrophic-root"),
+                "cmd={cat_cmd}"
+            );
+        }
+
+        // Dynamic/tainted HOME invoking `rm` must stay indeterminate AND deny (either via
+        // `fs.rm-catastrophic-root` or `runtime.indeterminate-analysis`), never resolving `$HOME`.
+        for tainted_rm_cmd in [
+            r#"HOME=$(echo /bin); "$HOME/rm" -rf /"#,
+            r#"HOME=""; "$HOME/bin/rm" -rf /"#,
+            r#"unset HOME; "$HOME/bin/rm" -rf /"#,
+            r#"for HOME in /bin; do "$HOME/rm" -rf /; done"#,
+            r#"HOME='$OTHER'; "$HOME/rm" -rf /"#,
+        ] {
+            let rep = evaluate_command(tainted_rm_cmd, &c, &policy, false);
+            assert_eq!(rep.decision, Decision::Deny, "cmd={tainted_rm_cmd}");
+            assert!(
+                rep.indeterminate,
+                "tainted HOME must remain indeterminate for: {tainted_rm_cmd}"
+            );
+            assert!(
+                rep.parse_warnings
+                    .iter()
+                    .any(|w| w.contains("unresolved dynamic command name")),
+                "expected unresolved dynamic command warning for: {tainted_rm_cmd}, got: {:?}",
+                rep.parse_warnings
+            );
+        }
+
+        // Dynamic/tainted HOME with a non-destructive basename or dynamic suffix must fail closed
+        // specifically with `runtime.indeterminate-analysis`.
+        for indeterminate_cmd in [
+            r#"HOME=$(echo /bin); "$HOME/tool.sh""#,
+            r#"HOME=""; "$HOME/tool.sh""#,
+            r#"unset HOME; "$HOME/tool.sh""#,
+            r#"for HOME in /bin; do "$HOME/tool.sh"; done"#,
+            r#"HOME='$OTHER'; "$HOME/tool.sh""#,
+            r#""$HOME/$CMD" -rf /"#,
+            r#""$HOME/$(echo rm)" -rf /"#,
+            r#""$HOME/`echo rm`" -rf /"#,
+        ] {
+            let rep = evaluate_command(indeterminate_cmd, &c, &policy, false);
+            assert_eq!(
+                rep.decision,
+                Decision::Deny,
+                "expected DENY for tainted/dynamic $HOME command: {indeterminate_cmd}"
+            );
+            assert!(rep.indeterminate, "cmd={indeterminate_cmd}");
+            assert_eq!(
+                rep.primary_finding.as_ref().map(|f| f.rule_id.as_str()),
+                Some("runtime.indeterminate-analysis"),
+                "expected runtime.indeterminate-analysis for: {indeterminate_cmd}, got: {:?}",
+                rep.findings
+            );
+        }
+    }
+
+    #[test]
+    fn branch_and_function_home_mutations_taint_and_redirects_resolve_home() {
+        let policy = Policy::default();
+        let c = ctx();
+
+        // 1. FunctionDef, conditional branches, loops, and conditional `&&` mutating HOME
+        //    (dynamically OR to a literal) must taint post-branch `$HOME/...` resolution.
+        for tainted_branch_cmd in [
+            r#"f() { HOME=$(echo /bin); }; f; "$HOME/foo""#,
+            r#"f() { HOME=/bin; }; f; "$HOME/foo""#,
+            r#"if true; then HOME=/bin; fi; "$HOME/foo""#,
+            r#"if false; then :; else HOME=/bin; fi; "$HOME/foo""#,
+            r#"if false; then :; elif HOME=/bin; then :; fi; "$HOME/foo""#,
+            r#"false || HOME=/bin; "$HOME/foo""#,
+            r#"false && HOME=/bin; "$HOME/foo""#,
+            r#"{ false && HOME=/bin; }; "$HOME/foo""#,
+            r#"for x in 1; do HOME=/bin; done; "$HOME/foo""#,
+            r#"while false; do HOME=/bin; done; "$HOME/foo""#,
+            r#"case x in x) HOME=/bin;; esac; "$HOME/foo""#,
+        ] {
+            let rep = evaluate_command(tainted_branch_cmd, &c, &policy, false);
+            assert_eq!(
+                rep.decision,
+                Decision::Deny,
+                "expected DENY for branch/function HOME mutation: {tainted_branch_cmd}"
+            );
+            assert!(rep.indeterminate, "cmd={tainted_branch_cmd}");
+            assert_eq!(
+                rep.primary_finding.as_ref().map(|f| f.rule_id.as_str()),
+                Some("runtime.indeterminate-analysis"),
+                "cmd={tainted_branch_cmd}, findings={:?}",
+                rep.findings
+            );
+        }
+
+        // Benign function/branch that never mutates HOME must still ALLOW `$HOME/...`.
+        for safe_branch_cmd in [
+            r#"f() { echo hi; }; f; "$HOME/.claude/scripts/core/foo.sh""#,
+            r#"if true; then echo ok; fi; "$HOME/.claude/scripts/core/foo.sh""#,
+            r#"echo ok && "$HOME/.claude/scripts/core/foo.sh""#,
+        ] {
+            let rep = evaluate_command(safe_branch_cmd, &c, &policy, false);
+            assert_eq!(
+                rep.decision,
+                Decision::Allow,
+                "expected ALLOW for benign branch/fn: {safe_branch_cmd}, findings={:?}",
+                rep.findings
+            );
+        }
+
+        // 2. Conditional `false && HOME=/tmp; rm -rf "$HOME/foo"` must NOT trust `/tmp`.
+        let rep_and_rm = evaluate_command(
+            r#"false && HOME=/tmp; rm -rf "$HOME/foo""#,
+            &c,
+            &policy,
+            false,
+        );
+        assert_eq!(rep_and_rm.decision, Decision::Deny);
+
+        // 3. Redirect targets must resolve `$HOME/...` (and literal vars) for both simple and
+        //    redirect-only commands.
+        let rep_etc = evaluate_command(r#"HOME=/etc; echo x > "$HOME/passwd""#, &c, &policy, false);
+        assert_eq!(rep_etc.decision, Decision::Deny);
+        assert_eq!(
+            rep_etc.primary_finding.as_ref().map(|f| f.rule_id.as_str()),
+            Some("fs.redirect-protected-path")
+        );
+
+        let rep_etc_only = evaluate_command(r#"HOME=/etc; > "$HOME/passwd""#, &c, &policy, false);
+        assert_eq!(rep_etc_only.decision, Decision::Deny);
+        assert_eq!(
+            rep_etc_only
+                .primary_finding
+                .as_ref()
+                .map(|f| f.rule_id.as_str()),
+            Some("fs.redirect-protected-path")
+        );
+
+        let rep_tamper_reassigned = evaluate_command(
+            r#"HOME=/home/dev/.config/agentshield; echo x > "$HOME/policy.toml""#,
+            &c,
+            &policy,
+            false,
+        );
+        assert_eq!(rep_tamper_reassigned.decision, Decision::Deny);
+        assert!(
+            rep_tamper_reassigned
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "self.tamper-protection"),
+            "expected self.tamper-protection in findings, got: {:?}",
+            rep_tamper_reassigned.findings
+        );
+        assert!(
+            rep_tamper_reassigned
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "fs.redirect-protected-path"),
+            "expected fs.redirect-protected-path in findings, got: {:?}",
+            rep_tamper_reassigned.findings
+        );
+
+        let rep_tamper_default = evaluate_command(
+            r#"echo x > "$HOME/.config/agentshield/policy.toml""#,
+            &c,
+            &policy,
+            false,
+        );
+        assert_eq!(rep_tamper_default.decision, Decision::Deny);
+        assert!(
+            rep_tamper_default
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "self.tamper-protection"),
+            "expected self.tamper-protection in findings, got: {:?}",
+            rep_tamper_default.findings
+        );
     }
 }

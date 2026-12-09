@@ -58,7 +58,10 @@ impl AgentKind {
                 vec![home.join(".gemini").join("antigravity-cli").join("brain")]
             }
             AgentKind::GeminiCli => vec![home.join(".gemini").join("tmp")],
-            AgentKind::Cursor => vec![home.join(".cursor").join("chats")],
+            AgentKind::Cursor => vec![
+                home.join(".cursor").join("chats"),
+                home.join(".cursor").join("projects"),
+            ],
             AgentKind::Copilot => vec![home.join(".copilot").join("sessions")],
         }
     }
@@ -97,4 +100,17 @@ pub fn detect_agent_env() -> Option<&'static str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_default_session_dirs_include_chats_and_projects() {
+        let home = Path::new("/Users/example");
+        let dirs = AgentKind::Cursor.default_session_dirs(home);
+        assert!(dirs.contains(&home.join(".cursor").join("chats")));
+        assert!(dirs.contains(&home.join(".cursor").join("projects")));
+    }
 }
