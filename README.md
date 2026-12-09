@@ -76,7 +76,7 @@ agentkit doctor
 
 ```yaml
 - name: Scan scripts and workflows with AgentShield
-  uses: emcee777/agentkit@v1.0.0
+  uses: emcee777/agentkit@v1.0.2
   with:
     paths: "scripts .github"
     sarif-file: "agentshield.sarif"

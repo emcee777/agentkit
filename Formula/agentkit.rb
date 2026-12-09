@@ -7,7 +7,7 @@ class Agentkit < Formula
   version "1.0.2"
 
   url "https://github.com/emcee777/agentkit/archive/refs/tags/v1.0.2.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  sha256 "943979c2d46a16ac6dd0cea907ed4e06d42f426c27edc751b87863e2c3c1115c"
 
   depends_on "rust" => :build
 
