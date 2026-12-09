@@ -1,0 +1,21 @@
+# Example Repository Policy (.agentshield.toml)
+#
+# SECURITY GUARANTEE: Project policies are STRICTLY MONOTONIC (strengthen-only).
+# An untrusted cloned repository can add extra protections and custom deny/ask/warn rules,
+# but can NEVER disable built-in packs/rules, add allowlist exemptions, or switch to audit mode.
+
+protected_paths = [
+    "migrations",
+    "infra/production",
+]
+
+[[rules]]
+id = "no-direct-prod-deploy"
+action = "deny"
+severity = "critical"
+program = "kubectl"
+args_contain = ["apply", "production"]
+args_not_contain = ["--dry-run=client", "--dry-run=server"]
+title = "Direct kubectl apply against production"
+reason = "Production deployments must go through CI/CD, not ad-hoc agent shell commands."
+suggestion = "Open a pull request or run with '--dry-run=server' to validate manifests."

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentkit-core",
+    "crates/agentshield",
+    "crates/agentlog",
+    "crates/agentmeter",
+    "crates/agentpost",
+    "crates/agentgraph",
+    "crates/agentmem",
+    "crates/agentmux",
+    "crates/agentkit",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/emcee777/agentkit"
+authors = ["AgentKit Contributors"]
+
+[workspace.dependencies]
+agentkit-core = { path = "crates/agentkit-core" }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+regex = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

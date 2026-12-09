@@ -1,0 +1,20 @@
+[package]
+name = "agentpost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local-first stdio MCP server and CLI for multi-agent messaging and advisory file leases"
+
+[[bin]]
+name = "agentpost"
+path = "src/main.rs"
+
+[dependencies]
+agentkit-core = { workspace = true }
+clap = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }

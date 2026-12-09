@@ -1,0 +1,45 @@
+# AgentShield User Policy (~/.config/agentshield/policy.toml)
+#
+# Full operator control. Syntax errors fail closed by default.
+
+# "enforce" (default) blocks destructive commands; "audit" logs warnings without blocking.
+mode = "enforce"
+
+# Fail closed on parser limits, malformed hook envelopes, or policy errors.
+fail_closed = true
+
+# Allow `rm -rf` on common build artifact dirs (node_modules, target, dist, build, __pycache__)
+# inside project subdirectories. Set to false for maximum strictness.
+allow_build_artifacts = true
+
+# Append-only rotating JSONL audit log (auto-rotates at 10 MiB).
+audit_log_enabled = true
+
+[packs]
+# All 11 built-in packs are enabled by default.
+# Available: core.filesystem, core.git, database, containers, kubernetes,
+#            cloud_iac, network_secrets, system, self_protect, tool_guard,
+#            exfil_supply_chain
+disabled = []
+
+# Additional paths protected against rm, mv, truncate, redirects, and Write/Edit tools.
+protected_paths = [
+    # "~/important-vault",
+]
+
+# Scoped allowlist entries (user-owned policy ONLY; ignored if placed in repo .agentshield.toml).
+# [[allowlist]]
+# command = "git branch -D scratch"
+# path_prefix = "/home/dev/projects/sandbox"
+# reason = "Scratch branch cleanup in local sandbox"
+
+# Custom declarative rules (structured argv matchers OR linear-time Rust regex).
+# [[rules]]
+# id = "no-prod-migrate-without-flag"
+# action = "deny"
+# severity = "high"
+# program = "prisma"
+# args_contain = ["migrate", "reset"]
+# args_not_contain = ["--dry-run"]
+# reason = "prisma migrate reset drops and recreates the entire database."
+# suggestion = "Use 'prisma migrate status' or run against a local dev database."

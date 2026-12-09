@@ -1,0 +1,20 @@
+[package]
+name = "agentmux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust multi-agent tmux swarm launcher, supervisor, and MCP server"
+
+[[bin]]
+name = "agentmux"
+path = "src/main.rs"
+
+[dependencies]
+agentkit-core.workspace = true
+clap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

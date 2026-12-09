@@ -1,0 +1,4 @@
+/target
+/campaign
+*.bak
+.DS_Store

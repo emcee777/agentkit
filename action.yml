@@ -1,0 +1,159 @@
+name: "AgentShield Security Scan"
+author: "AgentKit Contributors"
+description: "Run AgentShield pure-Rust AST scanner on shell scripts, Dockerfiles, Makefiles, and GitHub Actions workflows and emit SARIF 2.1.0."
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  paths:
+    description: "Space- or newline-separated files or directories to scan."
+    required: false
+    default: "."
+  sarif-file:
+    description: "Output path for the generated SARIF 2.1.0 report."
+    required: false
+    default: "agentshield.sarif"
+  fail-on-findings:
+    description: "Exit non-zero when AgentShield detects deny-level findings (true or false)."
+    required: false
+    default: "true"
+  agentshield-bin:
+    description: "Optional path to a pre-installed agentshield executable. When omitted, uses agentshield on PATH or builds from this action."
+    required: false
+    default: ""
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report."
+    value: ${{ steps.scan.outputs.sarif-file }}
+  findings-count:
+    description: "Total number of SARIF findings emitted."
+    value: ${{ steps.scan.outputs.findings-count }}
+  exit-code:
+    description: "Exit code returned by agentshield scan (0 = clean/warn, 2 = deny findings)."
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve or build agentshield binary
+      id: resolve-bin
+      shell: bash
+      env:
+        INPUT_BIN: ${{ inputs.agentshield-bin }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        if [ -n "$INPUT_BIN" ]; then
+          if [ ! -x "$INPUT_BIN" ]; then
+            echo "::error::agentshield-bin is not executable: $INPUT_BIN"
+            exit 1
+          fi
+          SHIELD_BIN="$INPUT_BIN"
+        elif command -v agentshield >/dev/null 2>&1; then
+          SHIELD_BIN="$(command -v agentshield)"
+        else
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "::error::Neither agentshield nor cargo was found on PATH. Install Rust or provide agentshield-bin."
+            exit 1
+          fi
+          TARGET_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/agentkit-action-target.XXXXXX")"
+          cargo build \
+            --manifest-path "${ACTION_PATH}/Cargo.toml" \
+            --release \
+            --locked \
+            -p agentshield \
+            --target-dir "$TARGET_DIR"
+          SHIELD_BIN="${TARGET_DIR}/release/agentshield"
+        fi
+
+        case "$SHIELD_BIN" in
+          *$'\n'*|*$'\r'*)
+            echo "::error::Resolved agentshield binary path contains invalid newline characters."
+            exit 1
+            ;;
+        esac
+
+        printf 'bin=%s\n' "$SHIELD_BIN" >> "$GITHUB_OUTPUT"
+
+    - name: Run AgentShield SARIF scan
+      id: scan
+      shell: bash
+      env:
+        SHIELD_BIN: ${{ steps.resolve-bin.outputs.bin }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        set -euo pipefail
+
+        case "$INPUT_FAIL_ON_FINDINGS" in
+          true|false) ;;
+          *)
+            echo "::error::fail-on-findings must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
+
+        if [ -z "$INPUT_SARIF_FILE" ]; then
+          echo "::error::sarif-file must not be empty"
+          exit 1
+        fi
+        case "$INPUT_SARIF_FILE" in
+          *$'\n'*|*$'\r'*)
+            echo "::error::sarif-file contains invalid newline characters"
+            exit 1
+            ;;
+        esac
+
+        TARGET_PATHS=()
+        while IFS= read -r line; do
+          set -f
+          read -r -a parts <<< "$line"
+          set +f
+          if [ "${#parts[@]}" -gt 0 ]; then
+            for p in "${parts[@]}"; do
+              if [ -n "$p" ]; then
+                TARGET_PATHS+=("$p")
+              fi
+            done
+          fi
+        done <<< "$INPUT_PATHS"
+
+        if [ "${#TARGET_PATHS[@]}" -eq 0 ]; then
+          TARGET_PATHS=(".")
+        fi
+
+        SARIF_DIR="$(dirname -- "$INPUT_SARIF_FILE")"
+        mkdir -p -- "$SARIF_DIR"
+
+        set +e
+        "$SHIELD_BIN" scan --format sarif -- "${TARGET_PATHS[@]}" > "$INPUT_SARIF_FILE"
+        SCAN_EXIT=$?
+        set -e
+
+        FINDINGS_COUNT=0
+        if command -v python3 >/dev/null 2>&1 && [ -s "$INPUT_SARIF_FILE" ]; then
+          FINDINGS_COUNT="$(python3 -c 'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(sum(len(r.get("results") or []) for r in (d.get("runs") or [])))' "$INPUT_SARIF_FILE" 2>/dev/null || echo 0)"
+        fi
+
+        {
+          printf 'sarif-file=%s\n' "$INPUT_SARIF_FILE"
+          printf 'findings-count=%s\n' "$FINDINGS_COUNT"
+          printf 'exit-code=%s\n' "$SCAN_EXIT"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "AgentShield scan complete: ${FINDINGS_COUNT} finding(s) written to ${INPUT_SARIF_FILE} (exit=${SCAN_EXIT})"
+
+        if [ "$SCAN_EXIT" -ne 0 ] && [ "$SCAN_EXIT" -ne 2 ]; then
+          echo "::error::agentshield scan exited unexpectedly with code ${SCAN_EXIT}"
+          exit "$SCAN_EXIT"
+        fi
+
+        if [ "$SCAN_EXIT" -eq 2 ] && [ "$INPUT_FAIL_ON_FINDINGS" = "true" ]; then
+          echo "::error::AgentShield detected ${FINDINGS_COUNT} blocking security finding(s). Inspect ${INPUT_SARIF_FILE}."
+          exit 2
+        fi

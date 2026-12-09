@@ -1,0 +1,163 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify #![forbid(unsafe_code)] in all 9 crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          for f in crates/*/src/lib.rs crates/*/src/main.rs; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Missing expected crate root: $f"
+              exit 1
+            fi
+            grep -Eq '^[[:space:]]*#!\[forbid\(unsafe_code\)\][[:space:]]*$' "$f" || {
+              echo "ERROR: Missing standalone #![forbid(unsafe_code)] in $f"
+              exit 1
+            }
+            count=$((count + 1))
+          done
+          if [ "$count" -lt 17 ]; then
+            echo "ERROR: Expected at least 17 crate roots across 9 crates, checked only $count"
+            exit 1
+          fi
+          echo "Verified #![forbid(unsafe_code)] in $count crate roots."
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace Tests (all 9 crates)
+        run: cargo test --workspace --locked
+      - name: Build Release Binaries (all 8 tools)
+        run: cargo build --workspace --release --locked
+      - name: Run AgentShield 160+ Security Corpus Gate
+        run: ./target/release/agentshield bench --corpus
+      - name: Run Live Doctor & Demo Smoke Tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/agentshield doctor
+          ./target/release/agentkit doctor
+          ./target/release/agentkit demo --no-color
+      - name: Verify Installer Syntax & Self-Scan Repo Scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/install-local.sh
+          ./target/release/agentshield scan scripts .github
+      - name: Verify Binary Sizes (< 4 MiB each, < 16 MiB combined)
+        shell: bash
+        run: |
+          set -euo pipefail
+          total=0
+          for bin in agentkit agentshield agentlog agentmeter agentpost agentgraph agentmem agentmux; do
+            path="target/release/${bin}"
+            if [ ! -x "$path" ]; then
+              echo "ERROR: Missing built release binary: $path"
+              exit 1
+            fi
+            size=$(wc -c < "$path" | tr -d '[:space:]')
+            total=$((total + size))
+            echo "${bin}: ${size} bytes"
+            if [ "$size" -gt 4194304 ]; then
+              echo "ERROR: ${bin} exceeded 4 MiB budget (${size} bytes)"
+              exit 1
+            fi
+          done
+          echo "Combined size (8 binaries): ${total} bytes"
+          if [ "$total" -gt 16777216 ]; then
+            echo "ERROR: Combined suite exceeded 16 MiB budget (${total} bytes)"
+            exit 1
+          fi
+
+  release:
+    name: Package Release (${{ matrix.target }})
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            cross_gcc: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            cross_gcc: false
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross_gcc: false
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross_gcc: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install aarch64 cross-linker
+        if: matrix.cross_gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build Release Target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          cargo build --workspace --release --locked --target "$TARGET"
+      - name: Archive & Checksum (all 8 binaries)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          OUT="agentkit-${TAG}-${TARGET}"
+          mkdir -p "$OUT"
+          for bin in agentkit agentshield agentlog agentmeter agentpost agentgraph agentmem agentmux; do
+            cp "target/${TARGET}/release/${bin}" "$OUT/"
+          done
+          cp LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "$OUT/"
+          tar -czf "${OUT}.tar.gz" "$OUT"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256"
+          else
+            shasum -a 256 "${OUT}.tar.gz" > "${OUT}.tar.gz.sha256"
+          fi
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            agentkit-*.tar.gz
+            agentkit-*.tar.gz.sha256

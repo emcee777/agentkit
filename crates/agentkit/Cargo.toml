@@ -1,0 +1,23 @@
+[package]
+name = "agentkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Unified control-room CLI, interactive demo, status dashboard, and MCP config generator for AgentKit"
+
+[[bin]]
+name = "agentkit"
+path = "src/main.rs"
+
+[dependencies]
+agentkit-core.workspace = true
+agentshield = { path = "../agentshield" }
+agentgraph = { path = "../agentgraph" }
+agentpost = { path = "../agentpost" }
+agentmem = { path = "../agentmem" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
